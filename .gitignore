@@ -1,0 +1,6 @@
+# Protect against accidentally committing a real browser token.
+# If you paste your PLAYWRIGHT_MCP_EXTENSION_TOKEN into a local copy, keep it
+# out of git. The committed cordis.patch.yml must keep the placeholder.
+*.local.yml
+.env
+.env.*

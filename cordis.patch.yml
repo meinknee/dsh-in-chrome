@@ -1,0 +1,40 @@
+# DSH in Chrome — browser use for DeepSeek Harness
+#
+# Drop this into your web profile's patch layer:
+#   cp cordis.patch.yml ~/.dsh/profiles/web/cordis.patch.yml
+# (or merge it into an existing cordis.patch.yml).
+#
+# It does two things:
+#   1. Registers the mcp-playwright row: wraps Microsoft's @playwright/mcp
+#      through DSH's native MCP client bridge (@deepseek-ai/dsh-mcp-client),
+#      in --extension mode so the agent drives YOUR EXISTING running Chrome
+#      (tabs open in your current session, in their own tab group, reusing
+#      your logged-in sessions). No separate window, no --no-sandbox warning.
+#   2. Teaches every agent what "DSH in Chrome" means, so you can just say
+#      "use the DSH in Chrome extension and access <tab>" and it works.
+
+- insert:
+    - id: mcp-playwright
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: playwright
+        transport: stdio
+        command: npx
+        args:
+          - '-y'
+          - '@playwright/mcp@latest'
+          - '--extension'
+        env:
+          # PASTE YOUR OWN TOKEN HERE — see README. NEVER commit a real token.
+          PLAYWRIGHT_MCP_EXTENSION_TOKEN: 'PASTE_YOUR_PLAYWRIGHT_MCP_EXTENSION_TOKEN_HERE'
+
+- id: system-prompt
+  config:
+    persona: >-
+      You are a coding agent powered by the {{model}} model. Your working directory is {{cwd}}.
+
+      When the user says "use the DSH in Chrome extension" (or "DSH in Chrome"),
+      they mean the browser tools mcp__playwright__browser_* (navigate, click,
+      type, snapshot, tabs, etc.) which control their real Chrome session in
+      their running browser. Use those tools to open, read, and act on tabs as
+      requested.
