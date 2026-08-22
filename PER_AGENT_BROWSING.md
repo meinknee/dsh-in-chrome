@@ -83,6 +83,10 @@ specific harness baseline and may need adaptation on newer versions:
 - Discovery is deferred: an agent starts with only a `mcp__*__browser_wake`
   tool. Calling it once connects and registers the `mcp__pw*__browser_*` tools.
   Agents that never browse spawn nothing.
+- **Tab hygiene (safety):** subagents are instructed to close **only the tabs
+  they opened** (by id, via `browser_close_tab`) when they finish, and **never**
+  to use `browser_reset` / any close-all action — that would close the user's
+  other tabs. Guidance lives in the browser preset persona.
 
 ## Security
 
