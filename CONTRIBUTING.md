@@ -14,9 +14,11 @@ connection **per agent**. The patch adds:
 
 - `lazy` connections — discover tools at startup, disconnect after an idle
   window, reconnect on demand (keeps idle sessions from holding a subprocess).
-- `perAgent` mode — watch for agents whose composed preset matches, and give
-  each one its own connection with its own serverName, registered into that
-  agent's scope only, torn down when the agent ends.
+- `deferDiscovery` — skip even the startup discovery: register a single
+  `__browser_wake` tool and connect only when an agent first uses a browser
+  tool, so agents that never browse spawn nothing.
+- `perAgent` mode — give every agent its own connection with its own serverName,
+  registered into that agent's scope only, torn down when the agent ends.
 
 With those two features in `mcp-client`, enabling per-agent browsing becomes a
 pure config change (a host row with `perAgent: true`), which is exactly what

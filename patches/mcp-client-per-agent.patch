@@ -12,7 +12,7 @@ index f452e3a81d..cfd52432f0 100644
      // The chain tail must survive a failed sync; the enqueuing caller owns reporting.
      syncChain = run.catch(() => {})
 diff --git a/packages/mcp/mcp-client/src/index.ts b/packages/mcp/mcp-client/src/index.ts
-index 5a2a52f55d..48820a41cf 100644
+index 5a2a52f55d..dbcc3d36f7 100644
 --- a/packages/mcp/mcp-client/src/index.ts
 +++ b/packages/mcp/mcp-client/src/index.ts
 @@ -17,6 +17,8 @@ import type { Context } from '@deepseek-ai/cordis'
@@ -24,7 +24,7 @@ index 5a2a52f55d..48820a41cf 100644
  import type { ReconnectConfig } from './connection.ts'
  // Side-effect type import: declaration-merges `ctx.tools` onto Context.
  import type {} from '@deepseek-ai/dsh-tools'
-@@ -70,6 +72,14 @@ export interface StdioConfig {
+@@ -70,6 +72,16 @@ export interface StdioConfig {
    failOnStartupError: boolean
    /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
    reconnect?: ReconnectConfig
@@ -32,14 +32,16 @@ index 5a2a52f55d..48820a41cf 100644
 +  lazy?: boolean
 +  /** Idle window in ms before a lazy connection disconnects (default 64000). */
 +  lazyIdleTimeoutMs?: number
-+  /** Provision one connection PER AGENT (instead of one shared) for agents on {@link preset}. */
++  /** Provision one connection PER AGENT (instead of one shared). */
 +  perAgent?: boolean
-+  /** Preset id whose agents get their own connection; required when `perAgent` is true. */
++  /** Deprecated: previously narrowed which preset's agents got a connection; per-agent mode is now universal. Ignored. */
 +  preset?: string
++  /** Defer tool discovery until first use: register a wake tool instead of connecting at startup. */
++  deferDiscovery?: boolean
  }
  
  /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
-@@ -92,6 +102,14 @@ export interface StreamableHttpConfig {
+@@ -92,6 +104,16 @@ export interface StreamableHttpConfig {
    failOnStartupError: boolean
    /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
    reconnect?: ReconnectConfig
@@ -47,36 +49,38 @@ index 5a2a52f55d..48820a41cf 100644
 +  lazy?: boolean
 +  /** Idle window in ms before a lazy connection disconnects (default 64000). */
 +  lazyIdleTimeoutMs?: number
-+  /** Provision one connection PER AGENT (instead of one shared) for agents on {@link preset}. */
++  /** Provision one connection PER AGENT (instead of one shared). */
 +  perAgent?: boolean
-+  /** Preset id whose agents get their own connection; required when `perAgent` is true. */
++  /** Deprecated: previously narrowed which preset's agents got a connection; per-agent mode is now universal. Ignored. */
 +  preset?: string
++  /** Defer tool discovery until first use: register a wake tool instead of connecting at startup. */
++  deferDiscovery?: boolean
  }
  
  /** Configuration for one stdio or Streamable HTTP MCP server. */
-@@ -115,6 +133,10 @@ export const Config = z.union([
+@@ -115,6 +137,10 @@ export const Config = z.union([
      toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
      failOnStartupError: z.boolean().default(false),
      reconnect: Reconnect,
 +    lazy: z.boolean().default(false),
 +    lazyIdleTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS),
 +    perAgent: z.boolean().default(false),
-+    preset: z.string(),
++    deferDiscovery: z.boolean().default(false),
    }),
    z.object({
      transport: z.const('streamable-http'),
-@@ -124,6 +146,10 @@ export const Config = z.union([
+@@ -124,6 +150,10 @@ export const Config = z.union([
      toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
      failOnStartupError: z.boolean().default(false),
      reconnect: Reconnect,
 +    lazy: z.boolean().default(false),
 +    lazyIdleTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS),
 +    perAgent: z.boolean().default(false),
-+    preset: z.string(),
++    deferDiscovery: z.boolean().default(false),
    }),
  ]) as unknown as z<Config>
  
-@@ -138,6 +164,13 @@ export const Config = z.union([
+@@ -138,6 +168,13 @@ export const Config = z.union([
   * @returns startup readiness after connection and initial tool discovery settle.
   */
  export async function apply(ctx: Context, config: Config): Promise<void> {
@@ -90,7 +94,7 @@ index 5a2a52f55d..48820a41cf 100644
    // Fail loud at load: reconnect misconfiguration (including programmatic
    // construction that bypassed Schemastery) rejects THIS instance before any
    // effect registers.
-@@ -163,7 +196,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+@@ -163,7 +200,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
    // The supervisor owns the client/transport generations, the reconnect
    // loop, and the live tool registrations; disposal stops reconnection,
    // quiesces in-flight work, and unregisters the current generation.
@@ -103,10 +107,10 @@ index 5a2a52f55d..48820a41cf 100644
      return () => connection.dispose()
 diff --git a/packages/mcp/mcp-client/src/lazy.ts b/packages/mcp/mcp-client/src/lazy.ts
 new file mode 100644
-index 0000000000..bab39f9338
+index 0000000000..34ec25a523
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/lazy.ts
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,241 @@
 +/**
 + * Lazy MCP connection controller.
 + *
@@ -257,27 +261,28 @@ index 0000000000..bab39f9338
 +    return connecting
 +  }
 +
-+  // Startup: connect once to discover + register tool signatures, then arm idle.
-+  const readyPromise = (async (): Promise<ConnectionOutcome> => {
-+    try {
-+      const gen = new Client(
-+        { name: 'dsh-mcp-client', version: '0.0.1' },
-+        { capabilities: {} },
-+      )
-+      const closed: PromiseWithResolvers<void> = Promise.withResolvers()
-+      gen.onclose = () => {
-+        closed.resolve()
-+        if (liveClient === gen) {
-+          liveClient = undefined
-+          liveClosed = undefined
-+        }
++  /** Connect once and discover/register the server's tools; returns tool count. */
++  async function connectAndDiscover(): Promise<number> {
++    if (disposed) throw new Error(`${label}: disposed`)
++    const gen = new Client(
++      { name: 'dsh-mcp-client', version: '0.0.1' },
++      { capabilities: {} },
++    )
++    const closed: PromiseWithResolvers<void> = Promise.withResolvers()
++    gen.onclose = () => {
++      closed.resolve()
++      if (liveClient === gen) {
++        liveClient = undefined
++        liveClosed = undefined
 +      }
-+      liveClient = gen
-+      liveClosed = closed.promise
++    }
++    liveClient = gen
++    liveClosed = closed.promise
++    try {
 +      await gen.connect(createTransport(config))
 +      disposers = await syncTools(gen, ctx, startupOpts, disposers, acquire)
 +      armIdle()
-+      return {}
++      return disposers.size
 +    } catch (error) {
 +      const cur = liveClient
 +      const curClosed = liveClosed
@@ -287,9 +292,53 @@ index 0000000000..bab39f9338
 +        try { await cur.close() } catch { /* already gone */ }
 +        if (curClosed !== undefined) await waitForClose(curClosed)
 +      }
-+      return { error }
++      throw error
 +    }
-+  })()
++  }
++
++  let readyPromise: Promise<ConnectionOutcome>
++  let wakeDisposer: (() => void) | undefined
++
++  if (config.deferDiscovery === true) {
++    // Deferred discovery: do NOT connect at startup. Register a single wake
++    // tool; its first call connects, discovers, and registers the real tools.
++    // This keeps an agent that never browses from spawning any subprocess.
++    const wakeName = `mcp__${config.serverName}__browser_wake`
++    wakeDisposer = ctx.tools.register({
++      name: wakeName,
++      description: 'Load this agent\'s browser tools. Call once before using browser tools.',
++      parameters: { type: 'object', properties: {}, additionalProperties: false },
++      output: {
++        schema: {
++          type: 'object',
++          properties: { content: { type: 'array', items: {} } },
++          required: ['content'],
++          additionalProperties: false,
++        },
++        render(_args, value) {
++          const result = value as { content?: Array<{ text?: string }> }
++          const text = Array.isArray(result?.content)
++            ? result.content.map((b) => b?.text ?? '').join('\n')
++            : String(value)
++          return [{ type: 'text', text }]
++        },
++      },
++      execute: async () => {
++        const count = await connectAndDiscover()
++        return { content: [{ type: 'text', text: `Loaded ${count} browser tools.` }] }
++      },
++    })
++    readyPromise = Promise.resolve({})
++  } else {
++    readyPromise = (async (): Promise<ConnectionOutcome> => {
++      try {
++        await connectAndDiscover()
++        return {}
++      } catch (error) {
++        return { error }
++      }
++    })()
++  }
 +
 +  return {
 +    ready: readyPromise,
@@ -297,6 +346,7 @@ index 0000000000..bab39f9338
 +      disposed = true
 +      clearIdle()
 +      await suspend()
++      if (wakeDisposer !== undefined) wakeDisposer()
 +      for (const dispose of disposers.values()) dispose()
 +      disposers = new Map()
 +    },
@@ -304,10 +354,10 @@ index 0000000000..bab39f9338
 +}
 diff --git a/packages/mcp/mcp-client/src/provision.ts b/packages/mcp/mcp-client/src/provision.ts
 new file mode 100644
-index 0000000000..d25f0f7558
+index 0000000000..ec41f6f63c
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/provision.ts
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,71 @@
 +/**
 + * Per-agent MCP provisioning.
 + *
@@ -317,11 +367,14 @@ index 0000000000..d25f0f7558
 + * subprocess, its own tab group). This module provisions one lazy connection
 + * PER AGENT instead.
 + *
-+ * Selection is by preset membership: an agent whose composed preset matches
-+ * `config.preset` gets its own connection when it is created, and that
-+ * connection is torn down when the agent leaves. Tools register through the
-+ * AGENT's scope context (`agent.ctx`), so each agent sees only its own
-+ * server-qualified tool set — no cross-agent contention on one transport.
++ * Provisioning is UNIVERSAL: every agent — on any preset — receives its own
++ * connection when it is created, and that connection is torn down when the
++ * agent leaves. Browser capability therefore follows the agent regardless of
++ * which persona it sits on; switching presets never forfeits it.
++ *
++ * Tools register through the AGENT's scope context (`agent.ctx`), so each
++ * agent sees only its own server-qualified tool set — no cross-agent
++ * contention on one transport.
 + *
 + * @module @deepseek-ai/dsh-mcp-client/provision
 + */
@@ -339,39 +392,32 @@ index 0000000000..d25f0f7558
 +/**
 + * Mint a unique serverName for one agent's connection.
 + *
-+ * Combines the preset id and a sanitized agent id for readability with a
++ * Combines a fixed `brws` tag and a sanitized agent id for readability with a
 + * time-based suffix for uniqueness across recreations of the same agent id.
 + * Always matches `[A-Za-z0-9_-]{1,32}`.
 + */
-+function mintServerName(preset: string, agentId: string): string {
-+  const base = `${preset}_${agentId.replace(SAFE_CHARS, '_')}`
++function mintServerName(agentId: string): string {
++  const base = `brws_${agentId.replace(SAFE_CHARS, '_')}`
 +  const prefix = base.slice(0, PREFIX_BUDGET)
 +  const entropy = Date.now().toString(36).slice(-6)
 +  return `${prefix}_${entropy}`.slice(0, 32)
 +}
 +
 +/**
-+ * Provision one lazy MCP connection per agent whose composed preset matches.
++ * Provision one lazy MCP connection per agent.
 + *
 + * Listens on the host plane so every agent — parents and subagents alike —
-+ * is seen. Each matching agent receives its own connection with its own
-+ * serverName; tools register into that agent's scope only.
++ * is seen. Each agent receives its own connection with its own serverName;
++ * tools register into that agent's scope only.
 + *
 + * @param ctx - host plugin context.
-+ * @param config - resolved MCP server config plus `perAgent`/`preset`.
++ * @param config - resolved MCP server config plus `perAgent`/`deferDiscovery`.
 + */
-+export function provisionPerAgent(ctx: Context, config: Config & { preset?: string }): void {
-+  const preset = config.preset
-+  if (preset === undefined || preset === '') {
-+    throw new Error('mcp-client: perAgent mode requires a "preset" naming which agents get this server\'s tools')
-+  }
++export function provisionPerAgent(ctx: Context, config: Config): void {
 +  const connections = new Map<string, ConnectionHandle>()
 +
 +  ctx.on('agent/created', ({ agent }: { agent: { id: string; ctx: Context } }) => {
-+    const ap = ctx.get('agentPresets') as { composedPreset(c: Context): string | undefined } | undefined
-+    if (ap === undefined) return
-+    if (ap.composedPreset(agent.ctx) !== preset) return
-+    const serverName = mintServerName(preset, agent.id)
++    const serverName = mintServerName(agent.id)
 +    const conn = startLazyConnection(agent.ctx, { ...config, serverName })
 +    connections.set(agent.id, conn)
 +  })

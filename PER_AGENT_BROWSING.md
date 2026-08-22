@@ -6,9 +6,11 @@ subagents** who each need to browse at the same time — they all share one
 serverName, one Playwright connection, and one tab group, so they contend and
 interfere.
 
-This repo ships a **true per-agent browsing** mode: each agent gets its **own**
-lazy Playwright connection, its **own** serverName, and its **own** tab group.
-Teammates browse independently in parallel.
+This repo ships a **true per-agent browsing** mode: **every** agent gets its
+**own** lazy Playwright connection, its **own** serverName, and its **own** tab
+group. Teammates browse independently in parallel — and because provisioning is
+**universal**, browser capability follows the agent regardless of which persona
+it sits on. Switching presets never forfeits it.
 
 ## Why the naive approach is shared
 
@@ -23,11 +25,13 @@ it runs once at mount time.
 Provision the browser connection **per agent** from the host side instead of
 putting it in the preset:
 
-1. **mcp-client gains a `perAgent` mode.** When enabled, it watches for agents
-   whose composed preset matches, and gives each one its own lazy connection
-   with its own serverName. Tools register into that agent's scope only.
-2. **A host row** enables that mode for the `browser` preset.
-3. **The preset** no longer declares a Playwright row at all.
+1. **mcp-client gains a `perAgent` mode.** When enabled, it gives EVERY agent
+   its own lazy connection with its own serverName. Tools register into that
+   agent's scope only.
+2. **A host row** enables that mode.
+3. **Deferred discovery** (`deferDiscovery: true`) means no subprocess spawns
+   until an agent first uses a browser tool — it calls a `__browser_wake` tool
+   once to load them.
 
 ## Files
 
@@ -58,8 +62,7 @@ specific harness baseline and may need adaptation on newer versions:
 
    Then rebuild the host libraries (`pnpm run build:lib:host`).
 
-2. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`
-   and set `agent-presets.default: browser`.
+2. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`.
 
 3. **Set the token in your environment** (e.g. a local `~/.dsh/secrets.sh`
    sourced by your launcher):
@@ -74,11 +77,12 @@ specific harness baseline and may need adaptation on newer versions:
 
 ## Behavior
 
-- Each agent on the `browser` preset gets its own connection and tab group.
+- **Every** agent gets its own connection and tab group, regardless of persona.
 - Connections are lazy: they connect on first browser use and disconnect after
   an idle window, so idle sessions hold no resident subprocess.
-- A new agent's browser tools appear a few seconds after it starts (schemas are
-  discovered on creation); later turns always have them.
+- Discovery is deferred: an agent starts with only a `mcp__*__browser_wake`
+  tool. Calling it once connects and registers the `mcp__pw*__browser_*` tools.
+  Agents that never browse spawn nothing.
 
 ## Security
 

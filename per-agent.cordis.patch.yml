@@ -2,14 +2,19 @@
 #
 # Merge this into your web profile's patch layer:
 #   ~/.dsh/profiles/web/cordis.patch.yml
-# (combine it with the `agent-presets.default: browser` entry so new sessions
-# default to the browser preset).
 #
 # This REPLACES the single shared `mcp-playwright` row from the base
-# cordis.patch.yml. It runs mcp-client in `perAgent` mode: each agent whose
-# composed preset is `browser` gets its OWN lazy Playwright MCP connection,
-# its OWN serverName, and its OWN tab group — so a team of subagents can each
-# browse independently without contending on one connection.
+# cordis.patch.yml. It runs mcp-client in `perAgent` mode: EVERY agent gets its
+# OWN lazy Playwright MCP connection, its OWN serverName, and its OWN tab group
+# — so a team of subagents can each browse independently without contending on
+# one connection.
+#
+# Provisioning is UNIVERSAL: browser capability follows the agent regardless of
+# which persona it sits on, so switching presets never forfeits it.
+#
+# `deferDiscovery: true` means no subprocess is spawned until the agent first
+# uses a browser tool (it calls the `mcp__*__browser_wake` tool once to load
+# them), so idle agents hold no resident process.
 #
 # REQUIREMENTS:
 #   1. Apply the mcp-client perAgent patch (see patches/mcp-client-per-agent.patch).
@@ -34,4 +39,4 @@
         lazy: true
         lazyIdleTimeoutMs: 42000
         perAgent: true
-        preset: browser
+        deferDiscovery: true
