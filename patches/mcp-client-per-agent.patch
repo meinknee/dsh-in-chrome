@@ -1,0 +1,433 @@
+diff --git a/packages/mcp/mcp-client/src/connection.ts b/packages/mcp/mcp-client/src/connection.ts
+index f452e3a81d..cfd52432f0 100644
+--- a/packages/mcp/mcp-client/src/connection.ts
++++ b/packages/mcp/mcp-client/src/connection.ts
+@@ -162,7 +162,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
+   function enqueueSync(generation: Client, syncOpts: ToolBridgeOptions = opts): Promise<void> {
+     const run = syncChain.then(async () => {
+       if (!isCurrent(generation)) return
+-      disposers = await syncTools(generation, ctx, syncOpts, disposers)
++      disposers = await syncTools(generation, ctx, syncOpts, disposers, () => Promise.resolve(generation))
+     })
+     // The chain tail must survive a failed sync; the enqueuing caller owns reporting.
+     syncChain = run.catch(() => {})
+diff --git a/packages/mcp/mcp-client/src/index.ts b/packages/mcp/mcp-client/src/index.ts
+index 5a2a52f55d..48820a41cf 100644
+--- a/packages/mcp/mcp-client/src/index.ts
++++ b/packages/mcp/mcp-client/src/index.ts
+@@ -17,6 +17,8 @@ import type { Context } from '@deepseek-ai/cordis'
+ import z from '@deepseek-ai/schemastery'
+ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
+ import { RECONNECT_DEFAULTS, resolveReconnectPolicy, startConnection } from './connection.ts'
++import { startLazyConnection } from './lazy.ts'
++import { provisionPerAgent } from './provision.ts'
+ import type { ReconnectConfig } from './connection.ts'
+ // Side-effect type import: declaration-merges `ctx.tools` onto Context.
+ import type {} from '@deepseek-ai/dsh-tools'
+@@ -70,6 +72,14 @@ export interface StdioConfig {
+   failOnStartupError: boolean
+   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
+   reconnect?: ReconnectConfig
++  /** Lazily connect: discover tools at startup, then disconnect after idle; reconnect on demand. */
++  lazy?: boolean
++  /** Idle window in ms before a lazy connection disconnects (default 64000). */
++  lazyIdleTimeoutMs?: number
++  /** Provision one connection PER AGENT (instead of one shared) for agents on {@link preset}. */
++  perAgent?: boolean
++  /** Preset id whose agents get their own connection; required when `perAgent` is true. */
++  preset?: string
+ }
+ 
+ /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
+@@ -92,6 +102,14 @@ export interface StreamableHttpConfig {
+   failOnStartupError: boolean
+   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
+   reconnect?: ReconnectConfig
++  /** Lazily connect: discover tools at startup, then disconnect after idle; reconnect on demand. */
++  lazy?: boolean
++  /** Idle window in ms before a lazy connection disconnects (default 64000). */
++  lazyIdleTimeoutMs?: number
++  /** Provision one connection PER AGENT (instead of one shared) for agents on {@link preset}. */
++  perAgent?: boolean
++  /** Preset id whose agents get their own connection; required when `perAgent` is true. */
++  preset?: string
+ }
+ 
+ /** Configuration for one stdio or Streamable HTTP MCP server. */
+@@ -115,6 +133,10 @@ export const Config = z.union([
+     toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
+     failOnStartupError: z.boolean().default(false),
+     reconnect: Reconnect,
++    lazy: z.boolean().default(false),
++    lazyIdleTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS),
++    perAgent: z.boolean().default(false),
++    preset: z.string(),
+   }),
+   z.object({
+     transport: z.const('streamable-http'),
+@@ -124,6 +146,10 @@ export const Config = z.union([
+     toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
+     failOnStartupError: z.boolean().default(false),
+     reconnect: Reconnect,
++    lazy: z.boolean().default(false),
++    lazyIdleTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS),
++    perAgent: z.boolean().default(false),
++    preset: z.string(),
+   }),
+ ]) as unknown as z<Config>
+ 
+@@ -138,6 +164,13 @@ export const Config = z.union([
+  * @returns startup readiness after connection and initial tool discovery settle.
+  */
+ export async function apply(ctx: Context, config: Config): Promise<void> {
++  // Per-agent mode: provision one connection per matching agent instead of one
++  // shared connection. Branches before the shared reservation/connection path.
++  if (config.perAgent === true) {
++    provisionPerAgent(ctx, config)
++    return
++  }
++
+   // Fail loud at load: reconnect misconfiguration (including programmatic
+   // construction that bypassed Schemastery) rejects THIS instance before any
+   // effect registers.
+@@ -163,7 +196,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+   // The supervisor owns the client/transport generations, the reconnect
+   // loop, and the live tool registrations; disposal stops reconnection,
+   // quiesces in-flight work, and unregisters the current generation.
+-  const connection = startConnection(ctx, config, reconnect)
++  const connection = config.lazy === true
++    ? startLazyConnection(ctx, config)
++    : startConnection(ctx, config, reconnect)
+ 
+   ctx.effect(() => {
+     return () => connection.dispose()
+diff --git a/packages/mcp/mcp-client/src/lazy.ts b/packages/mcp/mcp-client/src/lazy.ts
+new file mode 100644
+index 0000000000..bab39f9338
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/lazy.ts
+@@ -0,0 +1,195 @@
++/**
++ * Lazy MCP connection controller.
++ *
++ * Unlike the eager supervisor (connection.ts), which keeps one server process
++ * alive for the plugin's lifetime, this controller connects only long enough to
++ * discover and register the server's tools at startup, then disconnects after a
++ * configurable idle window. A tool call re-establishes the connection on demand,
++ * forwards the call, and re-arms the idle timer — so an idle session holds no
++ * resident server process while an active one pays only while it browses.
++ *
++ * Tool SIGNATURES stay registered across suspensions; only the live transport is
++ * torn down and re-established. Executors reach the live client through an
++ * `acquire()` closure rather than a fixed generation, so a resumed connection is
++ * transparent to already-registered tools.
++ *
++ * @module
++ */
++
++import { Client } from '@modelcontextprotocol/sdk/client/index.js'
++import type { Context } from '@deepseek-ai/cordis'
++import { createTransport } from './transport.ts'
++import { syncTools } from './tools.ts'
++import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
++import type { Config } from './index.ts'
++
++/** Grace period for a transport-owned close signal during teardown. */
++const GENERATION_CLOSE_TIMEOUT_MS = 6500
++
++/** Outcome of the startup connect + tool discovery, for startup-await semantics. */
++export interface ConnectionOutcome {
++  error?: unknown
++}
++
++/** Handle for one plugin instance's lazy connection. */
++export interface ConnectionHandle {
++  /** Settles when the startup connect + tool discovery completes (success or failure). */
++  ready: Promise<ConnectionOutcome>
++  /** Clear the idle timer, close any live transport, and unregister every tool. */
++  dispose(): Promise<void>
++}
++
++/** Wait for a transport-owned close signal without wedging teardown forever. */
++function waitForClose(closed: Promise<void>): Promise<boolean> {
++  return new Promise((resolve) => {
++    const t = setTimeout(() => resolve(false), GENERATION_CLOSE_TIMEOUT_MS)
++    t.unref()
++    void closed.then(() => {
++      clearTimeout(t)
++      resolve(true)
++    })
++  })
++}
++
++/**
++ * Start a lazy supervised connection for one MCP server.
++ *
++ * @param ctx - Cordis context providing the `tools` registry and logger.
++ * @param config - Resolved plugin config selecting the transport and server identity.
++ * @returns Handle with a `ready` promise for startup-await and a `dispose` for teardown.
++ */
++export function startLazyConnection(ctx: Context, config: Config & { lazyIdleTimeoutMs?: number }): ConnectionHandle {
++  const label = `mcp-client(${config.serverName})`
++  const opts: ToolBridgeOptions = {
++    registrationFailure: 'contain',
++    serverName: config.serverName,
++    toolCallTimeoutMs: config.toolCallTimeoutMs,
++  }
++  const startupOpts: ToolBridgeOptions = config.failOnStartupError
++    ? { ...opts, registrationFailure: 'throw' }
++    : opts
++  const idleTimeoutMs = config.lazyIdleTimeoutMs ?? 52000
++
++  let disposed = false
++  /** The live connected client executors use; undefined while suspended. */
++  let liveClient: Client | undefined
++  let liveClosed: Promise<void> | undefined
++  /** Live tool registrations owned by this server; survives suspensions. */
++  let disposers: ToolDisposers = new Map()
++  let idleTimer: NodeJS.Timeout | undefined
++  /** Guards concurrent reconnects so only one connection is established at a time. */
++  let connecting: Promise<Client> | undefined
++
++  function clearIdle(): void {
++    if (idleTimer !== undefined) {
++      clearTimeout(idleTimer)
++      idleTimer = undefined
++    }
++  }
++
++  function armIdle(): void {
++    clearIdle()
++    idleTimer = setTimeout(() => { void suspend() }, idleTimeoutMs)
++    idleTimer.unref()
++  }
++
++  /** Tear down the live transport (subprocess) but keep tool signatures registered. */
++  async function suspend(): Promise<void> {
++    if (disposed) return
++    const cur = liveClient
++    const curClosed = liveClosed
++    liveClient = undefined
++    liveClosed = undefined
++    if (cur !== undefined) {
++      try { await cur.close() } catch { /* transport already gone */ }
++      if (curClosed !== undefined) await waitForClose(curClosed)
++      ctx.logger.info(`${label}: idle — disconnected`)
++    }
++  }
++
++  /** Establish a fresh live client without re-syncing tools (already registered). */
++  async function doConnect(): Promise<Client> {
++    const gen = new Client(
++      { name: 'dsh-mcp-client', version: '0.0.1' },
++      { capabilities: {} },
++    )
++    const closed: PromiseWithResolvers<void> = Promise.withResolvers()
++    gen.onclose = () => {
++      closed.resolve()
++      if (liveClient === gen) {
++        liveClient = undefined
++        liveClosed = undefined
++      }
++    }
++    liveClient = gen
++    liveClosed = closed.promise
++    try {
++      await gen.connect(createTransport(config))
++      ctx.logger.info(`${label}: connected on demand`)
++      armIdle()
++      return gen
++    } catch (error) {
++      liveClient = undefined
++      liveClosed = undefined
++      try { await gen.close() } catch { /* already gone */ }
++      throw error
++    }
++  }
++
++  /** Return a live client, reconnecting on demand; re-arm the idle timer. */
++  async function acquire(): Promise<Client> {
++    if (disposed) throw new Error(`${label}: disposed`)
++    if (liveClient !== undefined) {
++      armIdle()
++      return liveClient
++    }
++    if (connecting !== undefined) return connecting
++    connecting = doConnect().finally(() => { connecting = undefined })
++    return connecting
++  }
++
++  // Startup: connect once to discover + register tool signatures, then arm idle.
++  const readyPromise = (async (): Promise<ConnectionOutcome> => {
++    try {
++      const gen = new Client(
++        { name: 'dsh-mcp-client', version: '0.0.1' },
++        { capabilities: {} },
++      )
++      const closed: PromiseWithResolvers<void> = Promise.withResolvers()
++      gen.onclose = () => {
++        closed.resolve()
++        if (liveClient === gen) {
++          liveClient = undefined
++          liveClosed = undefined
++        }
++      }
++      liveClient = gen
++      liveClosed = closed.promise
++      await gen.connect(createTransport(config))
++      disposers = await syncTools(gen, ctx, startupOpts, disposers, acquire)
++      armIdle()
++      return {}
++    } catch (error) {
++      const cur = liveClient
++      const curClosed = liveClosed
++      liveClient = undefined
++      liveClosed = undefined
++      if (cur !== undefined) {
++        try { await cur.close() } catch { /* already gone */ }
++        if (curClosed !== undefined) await waitForClose(curClosed)
++      }
++      return { error }
++    }
++  })()
++
++  return {
++    ready: readyPromise,
++    async dispose(): Promise<void> {
++      disposed = true
++      clearIdle()
++      await suspend()
++      for (const dispose of disposers.values()) dispose()
++      disposers = new Map()
++    },
++  }
++}
+diff --git a/packages/mcp/mcp-client/src/provision.ts b/packages/mcp/mcp-client/src/provision.ts
+new file mode 100644
+index 0000000000..d25f0f7558
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/provision.ts
+@@ -0,0 +1,75 @@
++/**
++ * Per-agent MCP provisioning.
++ *
++ * The ordinary mcp-client plugin (`apply`) connects ONE MCP server for the
++ * whole process — right for a shared capability, wrong when each agent must
++ * have its OWN isolated instance (its own serverName, its own transport
++ * subprocess, its own tab group). This module provisions one lazy connection
++ * PER AGENT instead.
++ *
++ * Selection is by preset membership: an agent whose composed preset matches
++ * `config.preset` gets its own connection when it is created, and that
++ * connection is torn down when the agent leaves. Tools register through the
++ * AGENT's scope context (`agent.ctx`), so each agent sees only its own
++ * server-qualified tool set — no cross-agent contention on one transport.
++ *
++ * @module @deepseek-ai/dsh-mcp-client/provision
++ */
++
++import type { Context } from '@deepseek-ai/cordis'
++import { startLazyConnection, type ConnectionHandle } from './lazy.ts'
++import type { Config } from './index.ts'
++
++/** Characters permitted in an MCP serverName (`[A-Za-z0-9_-]{1,32}`). */
++const SAFE_CHARS = /[^A-Za-z0-9_-]/g
++
++/** Cap on the prefixed portion so the trailing entropy always fits under 32 chars. */
++const PREFIX_BUDGET = 24
++
++/**
++ * Mint a unique serverName for one agent's connection.
++ *
++ * Combines the preset id and a sanitized agent id for readability with a
++ * time-based suffix for uniqueness across recreations of the same agent id.
++ * Always matches `[A-Za-z0-9_-]{1,32}`.
++ */
++function mintServerName(preset: string, agentId: string): string {
++  const base = `${preset}_${agentId.replace(SAFE_CHARS, '_')}`
++  const prefix = base.slice(0, PREFIX_BUDGET)
++  const entropy = Date.now().toString(36).slice(-6)
++  return `${prefix}_${entropy}`.slice(0, 32)
++}
++
++/**
++ * Provision one lazy MCP connection per agent whose composed preset matches.
++ *
++ * Listens on the host plane so every agent — parents and subagents alike —
++ * is seen. Each matching agent receives its own connection with its own
++ * serverName; tools register into that agent's scope only.
++ *
++ * @param ctx - host plugin context.
++ * @param config - resolved MCP server config plus `perAgent`/`preset`.
++ */
++export function provisionPerAgent(ctx: Context, config: Config & { preset?: string }): void {
++  const preset = config.preset
++  if (preset === undefined || preset === '') {
++    throw new Error('mcp-client: perAgent mode requires a "preset" naming which agents get this server\'s tools')
++  }
++  const connections = new Map<string, ConnectionHandle>()
++
++  ctx.on('agent/created', ({ agent }: { agent: { id: string; ctx: Context } }) => {
++    const ap = ctx.get('agentPresets') as { composedPreset(c: Context): string | undefined } | undefined
++    if (ap === undefined) return
++    if (ap.composedPreset(agent.ctx) !== preset) return
++    const serverName = mintServerName(preset, agent.id)
++    const conn = startLazyConnection(agent.ctx, { ...config, serverName })
++    connections.set(agent.id, conn)
++  })
++
++  ctx.on('agent/disposed', ({ agent }: { agent: { id: string } }) => {
++    const conn = connections.get(agent.id)
++    if (conn === undefined) return
++    connections.delete(agent.id)
++    void conn.dispose()
++  })
++}
+diff --git a/packages/mcp/mcp-client/src/tools.ts b/packages/mcp/mcp-client/src/tools.ts
+index 52f2a73738..f5ac7292b4 100644
+--- a/packages/mcp/mcp-client/src/tools.ts
++++ b/packages/mcp/mcp-client/src/tools.ts
+@@ -122,6 +122,9 @@ export function publicToolName(serverName: string, rawName: string): string {
+  * @param opts - Bridge options: server namespace and per-call timeout.
+  * @param previous - Disposer map from the prior sync generation; disposed
+  *   during the swap phase (only after the fetch phase succeeded).
++ * @param acquire - Supplies the live client at call time; defaults to the
++ *   passed `client` (eager mode) and is overridden by lazy mode to reconnect
++ *   on demand.
+  * @returns A map of registered public tool names to their unregister
+  *   disposers — the exact set of live registrations owned by this server.
+  */
+@@ -130,6 +133,7 @@ export async function syncTools(
+   ctx: Context,
+   opts: ToolBridgeOptions,
+   previous: ToolDisposers,
++  acquire: () => Promise<Client> = () => Promise.resolve(client),
+ ): Promise<ToolDisposers> {
+   // Phase 1: fetch and build the next generation without touching the registry.
+   const definitions = new Map<string, ToolDefinition>()
+@@ -148,7 +152,7 @@ export async function syncTools(
+         description: tool.description ?? '',
+         parameters: tool.inputSchema,
+         output: createOutput(tool.name, supportedOutputSchema(tool.outputSchema)),
+-        execute: createExecutor(client, tool.name, tool.execution?.taskSupport === 'required', opts),
++        execute: createExecutor(acquire, tool.name, tool.execution?.taskSupport === 'required', opts),
+       })
+     }
+     cursor = response.nextCursor
+@@ -226,7 +230,7 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
+  * the ToolRuntime's catch path produces an `isError` result for the model.
+  */
+ function createExecutor(
+-  client: Client,
++  acquire: () => Promise<Client>,
+   rawName: string,
+   taskRequired: boolean,
+   opts: ToolBridgeOptions,
+@@ -240,6 +244,7 @@ function createExecutor(
+     // string/number/null). Fallback to {} lets the MCP server produce a
+     // specific "missing required param" error the model can learn from.
+     const argsObj = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>
++    const client = await acquire()
+     const result = await callToolUncached(client, rawName, argsObj, exec, opts)
+ 
+     // The SDK may return a legacy `toolResult` shape; normalize to content array.

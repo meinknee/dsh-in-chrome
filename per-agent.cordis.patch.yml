@@ -1,0 +1,37 @@
+# DSH in Chrome — TRUE PER-AGENT BROWSING config
+#
+# Merge this into your web profile's patch layer:
+#   ~/.dsh/profiles/web/cordis.patch.yml
+# (combine it with the `agent-presets.default: browser` entry so new sessions
+# default to the browser preset).
+#
+# This REPLACES the single shared `mcp-playwright` row from the base
+# cordis.patch.yml. It runs mcp-client in `perAgent` mode: each agent whose
+# composed preset is `browser` gets its OWN lazy Playwright MCP connection,
+# its OWN serverName, and its OWN tab group — so a team of subagents can each
+# browse independently without contending on one connection.
+#
+# REQUIREMENTS:
+#   1. Apply the mcp-client perAgent patch (see patches/mcp-client-per-agent.patch).
+#   2. Set PLAYWRIGHT_MCP_EXTENSION_TOKEN in your environment (e.g. a local
+#      secrets file sourced by your launcher). NEVER hardcode it here.
+#
+# `serverName` is a placeholder satisfying the schema; per-agent mode mints a
+# unique name per agent and ignores it.
+- insert:
+    - id: mcp-browser-provision
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: browser-provision
+        transport: stdio
+        command: npx
+        args:
+          - '-y'
+          - '@playwright/mcp@latest'
+          - '--extension'
+        env:
+          PLAYWRIGHT_MCP_EXTENSION_TOKEN: !!js process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN ?? ''
+        lazy: true
+        lazyIdleTimeoutMs: 42000
+        perAgent: true
+        preset: browser

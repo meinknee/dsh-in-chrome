@@ -12,6 +12,8 @@ Say to any agent in the harness:
 
 The agent navigates, reads the page (via Playwright's accessibility tree — no vision model needed), clicks, and types — all inside the Chrome you already have open.
 
+> 🧑‍🤝‍🧑 **Running a team of subagents?** See **[Per-Agent Browsing](./PER_AGENT_BROWSING.md)** — each teammate gets its own browser connection and tab group so they can browse in parallel without contending.
+
 ## How it works
 
 - **Engine:** [Microsoft's `@playwright/mcp`](https://github.com/microsoft/playwright-mcp) — ~30 browser tools driven over Playwright's accessibility tree.
