@@ -26,7 +26,7 @@ The agent navigates, reads the page (via Playwright's accessibility tree — no 
 - Chrome (or Edge) running
 - The [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) installed
 
-## Install
+## Quick install (recommended — drop-in)
 
 1. **Copy the patch** into your web profile:
 
@@ -44,6 +44,18 @@ The agent navigates, reads the page (via Playwright's accessibility tree — no 
 4. **Put your token** into `cordis.patch.yml` where indicated (replace the placeholder). This auto-approves connections so you don't get an approval dialog every time.
 
 5. **Restart the harness.**
+
+That's it — every agent in the harness now has the browser tools.
+
+## Advanced: per-agent browsing (teams of subagents)
+
+> 🧑‍🤝‍🧑 **Running a team of subagents who each need to browse at once?** See **[Per-Agent Browsing](./PER_AGENT_BROWSING.md)** — each teammate gets its own browser connection and tab group so they browse in parallel without contending.
+
+⚠️ **This is an advanced path.** Unlike the drop-in install above, it requires **patching and rebuilding the DeepSeek Harness source** (it adds a `perAgent` mode to `mcp-client`). It is aimed at developers comfortable building from source. Full steps are in [`PER_AGENT_BROWSING.md`](./PER_AGENT_BROWSING.md).
+
+## Roadmap: making per-agent browsing a drop-in
+
+Today per-agent browsing needs a source patch because `mcp-client` has no `perAgent` mode in released Harness. The clean fix is to **contribute that mode upstream** to DeepSeek Harness, so a future release supports it via config alone — no patching or rebuilding for anyone. Tracked in [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
 ## Usage
 

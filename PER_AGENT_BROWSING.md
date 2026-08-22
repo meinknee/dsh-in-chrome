@@ -36,6 +36,17 @@ putting it in the preset:
 - `patches/mcp-client-per-agent.patch` — the mcp-client source change that adds
   `perAgent` mode (plus the underlying lazy-connection support it depends on).
 
+## Prerequisites
+
+⚠️ **This is an advanced, build-from-source path.** The bundled patch targets a
+specific harness baseline and may need adaptation on newer versions:
+
+- Generated against **DeepSeek Harness `0.1.0-rc.5`** at commit
+  `47f943859b` (`47f943859bef60e4160492346772ded9b24f765a`).
+- Requires a working Node/pnpm toolchain to rebuild the host libraries.
+- Until the `perAgent` mode lands upstream (see [`CONTRIBUTING.md`](./CONTRIBUTING.md)),
+  this is the only way to get per-agent browsing.
+
 ## Setup
 
 1. **Apply the mcp-client patch** to your DeepSeek Harness checkout:
