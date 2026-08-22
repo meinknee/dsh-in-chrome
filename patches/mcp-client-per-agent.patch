@@ -12,7 +12,7 @@ index f452e3a81d..cfd52432f0 100644
      // The chain tail must survive a failed sync; the enqueuing caller owns reporting.
      syncChain = run.catch(() => {})
 diff --git a/packages/mcp/mcp-client/src/index.ts b/packages/mcp/mcp-client/src/index.ts
-index 5a2a52f55d..dbcc3d36f7 100644
+index 5a2a52f55d..1f0178f59f 100644
 --- a/packages/mcp/mcp-client/src/index.ts
 +++ b/packages/mcp/mcp-client/src/index.ts
 @@ -17,6 +17,8 @@ import type { Context } from '@deepseek-ai/cordis'
@@ -24,7 +24,7 @@ index 5a2a52f55d..dbcc3d36f7 100644
  import type { ReconnectConfig } from './connection.ts'
  // Side-effect type import: declaration-merges `ctx.tools` onto Context.
  import type {} from '@deepseek-ai/dsh-tools'
-@@ -70,6 +72,16 @@ export interface StdioConfig {
+@@ -70,6 +72,18 @@ export interface StdioConfig {
    failOnStartupError: boolean
    /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
    reconnect?: ReconnectConfig
@@ -38,10 +38,12 @@ index 5a2a52f55d..dbcc3d36f7 100644
 +  preset?: string
 +  /** Defer tool discovery until first use: register a wake tool instead of connecting at startup. */
 +  deferDiscovery?: boolean
++  /** Internal: close this agent's owned tabs on dispose (set for subagents). Not user-configurable. */
++  autoCloseTabsOnDispose?: boolean
  }
  
  /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
-@@ -92,6 +104,16 @@ export interface StreamableHttpConfig {
+@@ -92,6 +106,18 @@ export interface StreamableHttpConfig {
    failOnStartupError: boolean
    /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
    reconnect?: ReconnectConfig
@@ -55,10 +57,12 @@ index 5a2a52f55d..dbcc3d36f7 100644
 +  preset?: string
 +  /** Defer tool discovery until first use: register a wake tool instead of connecting at startup. */
 +  deferDiscovery?: boolean
++  /** Internal: close this agent's owned tabs on dispose (set for subagents). Not user-configurable. */
++  autoCloseTabsOnDispose?: boolean
  }
  
  /** Configuration for one stdio or Streamable HTTP MCP server. */
-@@ -115,6 +137,10 @@ export const Config = z.union([
+@@ -115,6 +141,10 @@ export const Config = z.union([
      toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
      failOnStartupError: z.boolean().default(false),
      reconnect: Reconnect,
@@ -69,7 +73,7 @@ index 5a2a52f55d..dbcc3d36f7 100644
    }),
    z.object({
      transport: z.const('streamable-http'),
-@@ -124,6 +150,10 @@ export const Config = z.union([
+@@ -124,6 +154,10 @@ export const Config = z.union([
      toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
      failOnStartupError: z.boolean().default(false),
      reconnect: Reconnect,
@@ -80,7 +84,7 @@ index 5a2a52f55d..dbcc3d36f7 100644
    }),
  ]) as unknown as z<Config>
  
-@@ -138,6 +168,13 @@ export const Config = z.union([
+@@ -138,6 +172,13 @@ export const Config = z.union([
   * @returns startup readiness after connection and initial tool discovery settle.
   */
  export async function apply(ctx: Context, config: Config): Promise<void> {
@@ -94,7 +98,7 @@ index 5a2a52f55d..dbcc3d36f7 100644
    // Fail loud at load: reconnect misconfiguration (including programmatic
    // construction that bypassed Schemastery) rejects THIS instance before any
    // effect registers.
-@@ -163,7 +200,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+@@ -163,7 +204,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
    // The supervisor owns the client/transport generations, the reconnect
    // loop, and the live tool registrations; disposal stops reconnection,
    // quiesces in-flight work, and unregisters the current generation.
@@ -107,10 +111,10 @@ index 5a2a52f55d..dbcc3d36f7 100644
      return () => connection.dispose()
 diff --git a/packages/mcp/mcp-client/src/lazy.ts b/packages/mcp/mcp-client/src/lazy.ts
 new file mode 100644
-index 0000000000..34ec25a523
+index 0000000000..d6e94815d2
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/lazy.ts
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,289 @@
 +/**
 + * Lazy MCP connection controller.
 + *
@@ -132,12 +136,16 @@ index 0000000000..34ec25a523
 +import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 +import type { Context } from '@deepseek-ai/cordis'
 +import { createTransport } from './transport.ts'
-+import { syncTools } from './tools.ts'
++import { syncTools, callToolUncached, extractText } from './tools.ts'
 +import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
++import { TabTracker, parseTabList, tabFingerprint } from './tabTracker.ts'
 +import type { Config } from './index.ts'
 +
 +/** Grace period for a transport-owned close signal during teardown. */
 +const GENERATION_CLOSE_TIMEOUT_MS = 6500
++
++/** Overall budget for best-effort tab cleanup during dispose. */
++const TAB_CLEANUP_TIMEOUT_MS = 7500
 +
 +/** Outcome of the startup connect + tool discovery, for startup-await semantics. */
 +export interface ConnectionOutcome {
@@ -171,12 +179,18 @@ index 0000000000..34ec25a523
 + * @param config - Resolved plugin config selecting the transport and server identity.
 + * @returns Handle with a `ready` promise for startup-await and a `dispose` for teardown.
 + */
-+export function startLazyConnection(ctx: Context, config: Config & { lazyIdleTimeoutMs?: number }): ConnectionHandle {
++export function startLazyConnection(
++  ctx: Context,
++  config: Config & { lazyIdleTimeoutMs?: number; autoCloseTabsOnDispose?: boolean },
++): ConnectionHandle {
 +  const label = `mcp-client(${config.serverName})`
++  // Per-agent tab ownership tracker fed by the tool-result observer below.
++  const tracker = new TabTracker()
 +  const opts: ToolBridgeOptions = {
 +    registrationFailure: 'contain',
 +    serverName: config.serverName,
 +    toolCallTimeoutMs: config.toolCallTimeoutMs,
++    onToolResult: (rawName, args, text) => tracker.observe(rawName, args, text),
 +  }
 +  const startupOpts: ToolBridgeOptions = config.failOnStartupError
 +    ? { ...opts, registrationFailure: 'throw' }
@@ -340,9 +354,47 @@ index 0000000000..34ec25a523
 +    })()
 +  }
 +
++  /**
++   * Best-effort close of the tabs this agent explicitly opened.
++   *
++   * Runs only when `autoCloseTabsOnDispose` is set (subagents). Lists the
++   * current tabs through the live client (reconnecting on demand if the
++   * connection went idle), then closes exactly the tabs whose fingerprint this
++   * agent owns — never any other tab. Bounded by a timeout so dispose never
++   * wedges on a browser hiccup; failures leave tabs open rather than risking
++   * the user's personal tabs.
++   */
++  async function closeOwnedTabs(): Promise<void> {
++    if (config.autoCloseTabsOnDispose !== true) return
++    if (tracker.isEmpty()) return
++    let client: Client
++    try {
++      client = await acquire()
++    } catch {
++      return
++    }
++    const stubExec = { signal: undefined } as unknown as Parameters<typeof callToolUncached>[3]
++    const deadline = Date.now() + TAB_CLEANUP_TIMEOUT_MS
++    try {
++      const listResult = await callToolUncached(client, 'browser_tabs', { action: 'list' }, stubExec, opts)
++      const listText = extractText(Array.isArray(listResult.content) ? listResult.content : [], 'browser_tabs')
++      const ownedIndices = parseTabList(listText)
++        .filter((tab) => tracker.isOwned(tabFingerprint(tab)))
++        .map((tab) => tab.index)
++        .sort((a, b) => b - a)
++      for (const index of ownedIndices) {
++        if (Date.now() > deadline) break
++        await callToolUncached(client, 'browser_tabs', { action: 'close', index }, stubExec, opts)
++      }
++    } catch {
++      // Best-effort cleanup: never wedge dispose on a browser hiccup.
++    }
++  }
++
 +  return {
 +    ready: readyPromise,
 +    async dispose(): Promise<void> {
++      await closeOwnedTabs()
 +      disposed = true
 +      clearIdle()
 +      await suspend()
@@ -354,10 +406,10 @@ index 0000000000..34ec25a523
 +}
 diff --git a/packages/mcp/mcp-client/src/provision.ts b/packages/mcp/mcp-client/src/provision.ts
 new file mode 100644
-index 0000000000..ec41f6f63c
+index 0000000000..033a64c0cc
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/provision.ts
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,74 @@
 +/**
 + * Per-agent MCP provisioning.
 + *
@@ -416,9 +468,12 @@ index 0000000000..ec41f6f63c
 +export function provisionPerAgent(ctx: Context, config: Config): void {
 +  const connections = new Map<string, ConnectionHandle>()
 +
-+  ctx.on('agent/created', ({ agent }: { agent: { id: string; ctx: Context } }) => {
++  ctx.on('agent/created', ({ agent }: { agent: { id: string; ctx: Context; session?: { header?: { origin?: string } } } }) => {
 +    const serverName = mintServerName(agent.id)
-+    const conn = startLazyConnection(agent.ctx, { ...config, serverName })
++    // Subagents must release their browser tabs when they finish; main agents
++    // may keep theirs open. Origin distinguishes the two.
++    const isSubagent = agent.session?.header?.origin === 'subagent'
++    const conn = startLazyConnection(agent.ctx, { ...config, serverName, autoCloseTabsOnDispose: isSubagent })
 +    connections.set(agent.id, conn)
 +  })
 +
@@ -429,11 +484,144 @@ index 0000000000..ec41f6f63c
 +    void conn.dispose()
 +  })
 +}
+diff --git a/packages/mcp/mcp-client/src/tabTracker.ts b/packages/mcp/mcp-client/src/tabTracker.ts
+new file mode 100644
+index 0000000000..b35ef3984d
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/tabTracker.ts
+@@ -0,0 +1,105 @@
++/**
++ * Per-agent browser tab ownership tracking.
++ *
++ * In extension mode (@playwright/mcp `--extension`) every agent drives the
++ * SAME real Chrome, so agent tabs and the user's personal tabs coexist with no
++ * hard isolation. Blindly closing "all tabs" on dispose would therefore also
++ * close the user's personal tabs — unacceptable.
++ *
++ * This module solves that by tracking which tabs a SPECIFIC agent explicitly
++ * opened (via `browser_tabs` with `action: "new"`) and exposing exactly those
++ * fingerprints for deterministic cleanup on dispose. Ownership is attributed
++ * narrowly — only tabs that appear immediately after this agent's own
++ * `action: "new"` call — so it never claims a personal tab the user opened
++ * during the task. Popup tabs are consequently NOT claimed (they may remain),
++ * which is the deliberate safety/conservatism tradeoff.
++ *
++ * @module
++ */
++
++/** One parsed tab entry from a `browser_tabs` result. */
++export interface TabIdentity {
++  /** Positional index used by `browser_tabs` close/select. */
++  index: number
++  /** Page title. */
++  title: string
++  /** Page URL. */
++  url: string
++}
++
++/** Fingerprint delimiter — separates URL and title in the ownership key. */
++const FP_SEP = '\u0000'
++
++/** Fingerprint for one tab: URL + title. Stable across index shifts. */
++export function tabFingerprint(tab: Pick<TabIdentity, 'url' | 'title'>): string {
++  return `${tab.url}${FP_SEP}${tab.title}`
++}
++
++/**
++ * Parse the markdown tab list produced by `browser_tabs`.
++ *
++ * Format (from Playwright MCP `renderTabsMarkdown`):
++ * ```
++ * - 0: [Title](https://example.com)
++ * - 1: (current) [Another](https://foo.example)
++ * - 2: [Crash] [Broken](about:blank)
++ * ```
++ */
++export function parseTabList(text: string): TabIdentity[] {
++  const tabs: TabIdentity[] = []
++  const linePattern = /^- (\d+):( \(current\))?( \[crashed\])? \[(.*)\]\((.*)\)$/
++  for (const rawLine of text.split('\n')) {
++    const line = rawLine.trim()
++    const match = linePattern.exec(line)
++    if (!match) continue
++    tabs.push({
++      index: Number(match[1]),
++      title: match[4] ?? '',
++      url: match[5] ?? '',
++    })
++  }
++  return tabs
++}
++
++/**
++ * Records which tabs one agent opened and answers ownership queries.
++ *
++ * Observation is driven by the tool-result observer wired into the MCP tool
++ * bridge: every successful `browser_tabs` call hands its rendered tab list to
++ * {@link observe}. When the call was an `action: "new"`, any tab present now
++ * but absent from the previous observed list is attributed to this agent.
++ */
++export class TabTracker {
++  /** Fingerprints of tabs this agent explicitly opened. */
++  private readonly owned = new Set<string>()
++  /** Fingerprints from the most recently observed tab list. */
++  private lastSeen = new Set<string>()
++
++  /** True when no tab has been attributed to this agent yet. */
++  isEmpty(): boolean {
++    return this.owned.size === 0
++  }
++
++  /**
++   * Feed one tool-call result into the tracker.
++   *
++   * @param rawName - raw MCP tool name (must equal `browser_tabs` to matter).
++   * @param args - the tool arguments as sent on the wire.
++   * @param resultText - rendered text of the tool result.
++   */
++  observe(rawName: string, args: Record<string, unknown>, resultText: string): void {
++    if (rawName !== 'browser_tabs') return
++    const current = new Set(parseTabList(resultText).map(tabFingerprint))
++    if (args.action === 'new') {
++      for (const fp of current) {
++        if (!this.lastSeen.has(fp)) this.owned.add(fp)
++      }
++    }
++    this.lastSeen = current
++  }
++
++  /** True when the given fingerprint belongs to this agent. */
++  isOwned(fingerprint: string): boolean {
++    return this.owned.has(fingerprint)
++  }
++}
 diff --git a/packages/mcp/mcp-client/src/tools.ts b/packages/mcp/mcp-client/src/tools.ts
-index 52f2a73738..f5ac7292b4 100644
+index 52f2a73738..64ea3d410f 100644
 --- a/packages/mcp/mcp-client/src/tools.ts
 +++ b/packages/mcp/mcp-client/src/tools.ts
-@@ -122,6 +122,9 @@ export function publicToolName(serverName: string, rawName: string): string {
+@@ -27,6 +27,12 @@ export interface ToolBridgeOptions {
+   registrationFailure: 'contain' | 'throw'
+   serverName: string
+   toolCallTimeoutMs: number
++  /**
++   * Invoked after each successful tool call with the raw MCP tool name, the
++   * arguments as sent on the wire, and the extracted result text. Used by the
++   * per-agent tab tracker to observe `browser_tabs` outcomes.
++   */
++  onToolResult?: (rawName: string, args: Record<string, unknown>, text: string) => void
+ }
+ 
+ /** State for one sync generation: the current set of disposers keyed by public name. */
+@@ -62,7 +68,7 @@ function listToolsUncached(client: Client, cursor?: string) {
+ }
+ 
+ /** Call without the SDK pre-validating an output schema the bridge may not support. */
+-function callToolUncached(
++export function callToolUncached(
+   client: Client,
+   rawName: string,
+   args: Record<string, unknown>,
+@@ -122,6 +128,9 @@ export function publicToolName(serverName: string, rawName: string): string {
   * @param opts - Bridge options: server namespace and per-call timeout.
   * @param previous - Disposer map from the prior sync generation; disposed
   *   during the swap phase (only after the fetch phase succeeded).
@@ -443,7 +631,7 @@ index 52f2a73738..f5ac7292b4 100644
   * @returns A map of registered public tool names to their unregister
   *   disposers — the exact set of live registrations owned by this server.
   */
-@@ -130,6 +133,7 @@ export async function syncTools(
+@@ -130,6 +139,7 @@ export async function syncTools(
    ctx: Context,
    opts: ToolBridgeOptions,
    previous: ToolDisposers,
@@ -451,7 +639,7 @@ index 52f2a73738..f5ac7292b4 100644
  ): Promise<ToolDisposers> {
    // Phase 1: fetch and build the next generation without touching the registry.
    const definitions = new Map<string, ToolDefinition>()
-@@ -148,7 +152,7 @@ export async function syncTools(
+@@ -148,7 +158,7 @@ export async function syncTools(
          description: tool.description ?? '',
          parameters: tool.inputSchema,
          output: createOutput(tool.name, supportedOutputSchema(tool.outputSchema)),
@@ -460,7 +648,7 @@ index 52f2a73738..f5ac7292b4 100644
        })
      }
      cursor = response.nextCursor
-@@ -226,7 +230,7 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
+@@ -226,7 +236,7 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
   * the ToolRuntime's catch path produces an `isError` result for the model.
   */
  function createExecutor(
@@ -469,7 +657,7 @@ index 52f2a73738..f5ac7292b4 100644
    rawName: string,
    taskRequired: boolean,
    opts: ToolBridgeOptions,
-@@ -240,6 +244,7 @@ function createExecutor(
+@@ -240,6 +250,7 @@ function createExecutor(
      // string/number/null). Fallback to {} lets the MCP server produce a
      // specific "missing required param" error the model can learn from.
      const argsObj = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>
@@ -477,3 +665,28 @@ index 52f2a73738..f5ac7292b4 100644
      const result = await callToolUncached(client, rawName, argsObj, exec, opts)
  
      // The SDK may return a legacy `toolResult` shape; normalize to content array.
+@@ -249,6 +260,7 @@ function createExecutor(
+         : '(no output)'
+       const text = typeof rendered === 'string' ? rendered : '(no output)'
+       if (result.isError === true) throw new Error(text)
++      opts.onToolResult?.(rawName, argsObj, text)
+       return {
+         content: [{ type: 'text', text }],
+         ...result.structuredContent !== undefined
+@@ -268,6 +280,7 @@ function createExecutor(
+       throw new Error(text)
+     }
+ 
++    opts.onToolResult?.(rawName, argsObj, text)
+     return {
+       content,
+       ...result.structuredContent !== undefined
+@@ -285,7 +298,7 @@ function createExecutor(
+  * Defensive: fields that the MCP spec declares required (mimeType, text) are
+  * guarded with fallbacks because this is a network trust boundary.
+  */
+-function extractText(mcpContent: JsonValue[], toolName: string): string {
++export function extractText(mcpContent: JsonValue[], toolName: string): string {
+   const parts: string[] = []
+ 
+   for (const value of mcpContent) {
