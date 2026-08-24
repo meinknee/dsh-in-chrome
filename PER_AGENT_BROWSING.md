@@ -6,65 +6,20 @@ subagents** who each need to browse at the same time — they all share one
 serverName, one Playwright connection, and one tab group, so they contend and
 interfere.
 
-This repo ships a **true per-agent browsing** mode: **every** agent gets its
-**own** lazy Playwright connection, its **own** serverName, and its **own** tab
-group. Teammates browse independently in parallel — and because provisioning is
-**universal**, browser capability follows the agent regardless of which persona
-it sits on. Switching presets never forfeits it.
+Per-agent browsing gives **every** agent its **own** lazy Playwright connection,
+its **own** serverName, and its **own** tab group. Teammates browse
+independently in parallel — and because provisioning is **universal**, browser
+capability follows the agent regardless of which persona it sits on. Switching
+presets never forfeits it.
 
-## Why the naive approach is shared
+This mode is **built into recent DeepSeek Harness** (the `perAgent`, `lazy`, and
+`deferDiscovery` modes of `mcp-client` landed upstream on `main`). Enabling it
+is a pure config change — no source patch, no rebuild.
 
-DSH mounts an agent preset **once per process** under a standing scope. Every
-agent — parent and subagent — merely *joins* that one mount. So a Playwright
-row inside the preset is instantiated once and shared by everyone. The
-`!!js Date.now()+random` serverName trick does **not** give per-agent isolation;
-it runs once at mount time.
+## Enable it
 
-## The fix
-
-Provision the browser connection **per agent** from the host side instead of
-putting it in the preset:
-
-1. **mcp-client gains a `perAgent` mode.** When enabled, it gives EVERY agent
-   its own lazy connection with its own serverName. Tools register into that
-   agent's scope only.
-2. **A host row** enables that mode.
-3. **Deferred discovery** (`deferDiscovery: true`) means no subprocess spawns
-   until an agent first uses a browser tool — it calls a `__browser_wake` tool
-   once to load them.
-
-## Files
-
-- `per-agent.cordis.patch.yml` — the host-row config (merge into your web
-  profile patch). Uses a placeholder token read from the environment.
-- `patches/mcp-client-per-agent.patch` — the mcp-client source change that adds
-  `perAgent` mode (plus the underlying lazy-connection support it depends on).
-
-## Prerequisites
-
-⚠️ **This is an advanced, build-from-source path.** The bundled patch targets a
-specific harness baseline and may need adaptation on newer versions:
-
-- Generated against **DeepSeek Harness `0.1.0-rc.5`** at commit
-  `47f943859b` (`47f943859bef60e4160492346772ded9b24f765a`).
-- Requires a working Node/pnpm toolchain to rebuild the host libraries.
-- Until the `perAgent` mode lands upstream (see [`CONTRIBUTING.md`](./CONTRIBUTING.md)),
-  this is the only way to get per-agent browsing.
-
-## Setup
-
-1. **Apply the mcp-client patch** to your DeepSeek Harness checkout:
-
-   ```bash
-   cd <your-deepseek-harness-checkout>
-   git apply /path/to/patches/mcp-client-per-agent.patch
-   ```
-
-   Then rebuild the host libraries (`pnpm run build:lib:host`).
-
-2. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`.
-
-3. **Set the token in your environment** (e.g. a local `~/.dsh/secrets.sh`
+1. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`.
+2. **Set the token in your environment** (e.g. a local `~/.dsh/secrets.sh`
    sourced by your launcher):
 
    ```bash
@@ -72,24 +27,28 @@ specific harness baseline and may need adaptation on newer versions:
    ```
 
    Never hardcode it in a committed file.
+3. **Restart the harness.**
 
-4. **Restart the harness.**
+> Requires a DeepSeek Harness build that includes the per-agent mode (landed on
+> `main` after `0.1.0-rc.5`). Older releases predate it.
 
-## Behavior
+## How it behaves
 
 - **Every** agent gets its own connection and tab group, regardless of persona.
-- Connections are lazy: they connect on first browser use and disconnect after
-  an idle window, so idle sessions hold no resident subprocess.
-- Discovery is deferred: an agent starts with only a `mcp__*__browser_wake`
+- **Lazy:** connections connect on first browser use and disconnect after an
+  idle window, so idle sessions hold no resident subprocess.
+- **Deferred discovery:** an agent starts with only a `mcp__*__browser_wake`
   tool. Calling it once connects and registers the `mcp__pw*__browser_*` tools.
   Agents that never browse spawn nothing.
-- **Tab hygiene (deterministic):** when a **subagent** finishes, its browser
+- **Deterministic tab hygiene:** when a **subagent** finishes, its browser
   connection is torn down and the tabs it explicitly opened are closed
   automatically. Ownership is tracked per agent: only tabs that appeared right
   after that agent's own `browser_tabs` "new" call are closed — never the
   user's personal tabs. Main agents may keep their tabs open. This no longer
   depends on the model remembering to close tabs. (Popup tabs are not tracked
   and may remain; this is the deliberate safety/conservatism tradeoff.)
+- **Self-healing:** a Chrome-level sweeper reclaims orphaned `connect.html`
+  pages whose relay port is dead, so even a crashed agent can't strand a tab.
 
 ## Security
 

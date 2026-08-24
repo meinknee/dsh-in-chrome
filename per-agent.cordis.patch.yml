@@ -17,7 +17,8 @@
 # them), so idle agents hold no resident process.
 #
 # REQUIREMENTS:
-#   1. Apply the mcp-client perAgent patch (see patches/mcp-client-per-agent.patch).
+#   1. A DeepSeek Harness build that includes the per-agent mode (landed on
+#      `main` after 0.1.0-rc.5). No source patch needed.
 #   2. Set PLAYWRIGHT_MCP_EXTENSION_TOKEN in your environment (e.g. a local
 #      secrets file sourced by your launcher). NEVER hardcode it here.
 #
