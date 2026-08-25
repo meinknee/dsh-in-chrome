@@ -12,14 +12,30 @@ independently in parallel — and because provisioning is **universal**, browser
 capability follows the agent regardless of which persona it sits on. Switching
 presets never forfeits it.
 
-This mode is **built into recent DeepSeek Harness** (the `perAgent`, `lazy`, and
-`deferDiscovery` modes of `mcp-client` landed upstream on `main`). Enabling it
-is a pure config change — no source patch, no rebuild.
+This mode is **not yet in released DeepSeek Harness**. The `perAgent`, `lazy`,
+and `deferDiscovery` modes of `mcp-client` are implemented and tested, but they
+have not merged upstream yet. Until they do, this repo carries the change as a
+patch ([`patches/mcp-client-per-agent.patch`](./patches/mcp-client-per-agent.patch))
+so early adopters can use it today. We are working to land it upstream; once it
+merges, this becomes a pure config change.
 
 ## Enable it
 
-1. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`.
-2. **Set the token in your environment** (e.g. a local `~/.dsh/secrets.sh`
+> ⚠️ **Build-from-source path.** Requires a working Node/pnpm toolchain to
+> rebuild the DeepSeek Harness host libraries.
+
+1. **Apply the patch** to a DeepSeek Harness checkout pinned to the matching
+   baseline:
+
+   ```bash
+   cd <your-deepseek-harness-checkout>
+   git checkout b150a551   # the baseline this patch targets
+   git apply /path/to/patches/mcp-client-per-agent.patch
+   pnpm run build:lib:host
+   ```
+
+2. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`.
+3. **Set the token in your environment** (e.g. a local `~/.dsh/secrets.sh`
    sourced by your launcher):
 
    ```bash
@@ -27,10 +43,11 @@ is a pure config change — no source patch, no rebuild.
    ```
 
    Never hardcode it in a committed file.
-3. **Restart the harness.**
+4. **Restart the harness.**
 
-> Requires a DeepSeek Harness build that includes the per-agent mode (landed on
-> `main` after `0.1.0-rc.5`). Older releases predate it.
+> The patch targets DeepSeek Harness baseline `b150a551`. Newer upstream commits
+> may need light adaptation; the patch is regenerated whenever the feature is
+> refreshed.
 
 ## How it behaves
 

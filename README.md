@@ -51,17 +51,20 @@ One connection shared by every agent. Fine for a single user.
 
 ### Option B — per-agent browsing (teams of subagents)
 
-Every agent gets its **own** connection and tab group, so a team of subagents can browse in parallel without contending on one browser. Built into recent DeepSeek Harness — **config only, no source patch**.
+Every agent gets its **own** connection and tab group, so a team of subagents can browse in parallel without contending on one browser.
 
-1. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`.
-2. **Set the token in your environment** (e.g. a local `~/.dsh/secrets.sh` sourced by your launcher):
+> ⚠️ **Experimental.** This mode is **not yet in released DeepSeek Harness**. It requires applying the bundled patch ([`patches/mcp-client-per-agent.patch`](./patches/mcp-client-per-agent.patch)) to a pinned Harness checkout and rebuilding. We are working to merge it upstream; until then it is a build-from-source path. Full steps in **[Per-Agent Browsing](./PER_AGENT_BROWSING.md)**.
+
+1. **Apply the patch + rebuild** your DeepSeek Harness checkout (see [Per-Agent Browsing](./PER_AGENT_BROWSING.md)).
+2. **Merge `per-agent.cordis.patch.yml`** into `~/.dsh/profiles/web/cordis.patch.yml`.
+3. **Set the token in your environment** (e.g. a local `~/.dsh/secrets.sh` sourced by your launcher):
 
    ```bash
    export PLAYWRIGHT_MCP_EXTENSION_TOKEN='<paste-your-token>'
    ```
 
    Never hardcode it in a committed file.
-3. **Restart the harness.**
+4. **Restart the harness.**
 
 See **[Per-Agent Browsing](./PER_AGENT_BROWSING.md)** for how it behaves.
 

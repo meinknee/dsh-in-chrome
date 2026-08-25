@@ -1,0 +1,1291 @@
+diff --git a/packages/mcp/mcp-client/src/chromeSweep.ts b/packages/mcp/mcp-client/src/chromeSweep.ts
+new file mode 100644
+index 000000000..4e76b4cbb
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/chromeSweep.ts
+@@ -0,0 +1,231 @@
++/**
++ * Chrome-level stale connect-page sweeper.
++ *
++ * Upstream root cause (@playwright/mcp): `_openConnectPageInBrowser()` spawns
++ * Chrome with the connect.html URL as a COMMAND-LINE ARGUMENT. On relay stop the
++ * WebSocket closes but NOBODY removes that tab, and the spawn is detached so no
++ * handle exists. In-context cleanup therefore races a losing race, and leaks
++ * scale with concurrency.
++ *
++ * All agents share ONE extension token, so stale pages cannot be discriminated
++ * by token. They CAN be discriminated by relay PORT: each connection's
++ * connect.html carries `mcpRelayUrl=ws://127.0.0.1:<port>`, and a dead
++ * connection's port stops listening.
++ *
++ * This module works at the CHROME level (AppleScript), which sees ALL tabs —
++ * unlike an agent's isolated Playwright context. It closes ONLY stale
++ * connect.html pages whose relay port is no longer listening, so it can never
++ * touch a live agent's page or a user's personal tab (personal tabs never match
++ * `chrome-extension://…/connect.html`).
++ *
++ * @module @deepseek-ai/dsh-mcp-client/chromeSweep
++ */
++
++import { execSync } from 'node:child_process'
++import { writeFileSync, unlinkSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { diag } from './diag.ts'
++
++/** One enumerated Chrome tab reference. */
++interface TabRef {
++  windowIndex: number
++  tabIndex: number
++  url: string
++  port?: number
++}
++
++/** Matches ONLY the extension connect page — never any other extension page. */
++const CONNECT_RE = /^chrome-extension:\/\/[a-z0-9]+\/connect\.html(?:\?|$)/
++
++/**
++ * Timing constants are DELIBERATE SPEC VALUES (not jitter):
++ * - TOTAL_BUDGET_MS = 15000 (hard runtime bound)
++ * - delayMs default = 750 (grace for a dying subprocess to release its port)
++ * - lsof / osascript timeouts = 5000 each
++ * Do not change them casually; they were audited by review.
++ */
++const TOTAL_BUDGET_MS = 15000
++
++/** Count of consecutive enumeration failures (observability of silent degradation). */
++let consecutiveEnumFailures = 0
++
++/** Wrap a string in an AppleScript double-quoted literal (doubling embedded quotes). */
++function appleQuote(value: string): string {
++  return '"' + value.replace(/"/g, '""') + '"'
++}
++
++/** Enumerate every tab of every Chrome window via AppleScript. */
++function enumerateTabs(timeoutMs: number): TabRef[] {
++  const script = [
++    'tell application "Google Chrome"',
++    '  set out to ""',
++    '  repeat with w in windows',
++    '    set wi to index of w',
++    '    set ti to 0',
++    '    repeat with t in tabs of w',
++    '      set ti to ti + 1',
++    '      set out to out & wi & "\\t" & ti & "\\t" & (URL of t) & "\\n"',
++    '    end repeat',
++    '  end repeat',
++    '  return out',
++    'end tell',
++  ].join('\n')
++  // Write the script to a temp file and run `osascript <file>`. Passing it via
++  // `-e` with JSON escaping breaks because bash does not turn escaped-newlines
++  // back into real newlines inside double quotes.
++  const file = join(tmpdir(), `dsh-sweep-${Date.now()}-${Math.round(Math.random() * 65432)}.scpt`)
++  writeFileSync(file, script)
++  let raw = ''
++  try {
++    raw = execSync(`osascript "${file}"`, { encoding: 'utf8', timeout: timeoutMs })
++  } finally {
++    try { unlinkSync(file) } catch { /* best-effort */ }
++  }
++  const refs: TabRef[] = []
++  for (const line of raw.split('\n')) {
++    const parts = line.split('\t')
++    if (parts.length < 3) continue
++    const windowIndex = Number(parts[0])
++    const tabIndex = Number(parts[1])
++    const url = parts.slice(2).join('\t')
++    if (!Number.isFinite(windowIndex) || !Number.isFinite(tabIndex)) continue
++    refs.push({ windowIndex, tabIndex, url })
++  }
++  return refs
++}
++
++/**
++ * Extract the relay port from a connect.html URL.
++ *
++ * Decodes the query first (the mcpRelayUrl value is percent-encoded), then parses
++ * host and port. Returns undefined for anything that is not a loopback relay.
++ */
++function extractPort(url: string): number | undefined {
++  try {
++    const q = url.indexOf('?')
++    if (q < 0) return undefined
++    const params = new URLSearchParams(decodeURIComponent(url.slice(q + 1)))
++    const relay = params.get('mcpRelayUrl')
++    if (!relay) return undefined
++    const u = new URL(relay)
++    // Node keeps IPv6 brackets in hostname ([::1]); strip them for comparison.
++    const host = u.hostname.startsWith('[') && u.hostname.endsWith(']')
++      ? u.hostname.slice(1, -1)
++      : u.hostname
++    // Relay binds loopback; accept IPv4, IPv6, and hostname forms.
++    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') return undefined
++    const port = u.port ? Number(u.port) : NaN
++    return Number.isFinite(port) && port > 0 ? port : undefined
++  } catch {
++    return undefined
++  }
++}
++
++/** True when something is LISTENING on the given TCP port (i.e. a live relay). */
++function portListening(port: number): boolean {
++  try {
++    const out = execSync(`lsof -nP -iTCP:${port} -sTCP:LISTEN`, { encoding: 'utf8', timeout: 5000 })
++    return out.trim().length > 0
++  } catch {
++    return false
++  }
++}
++
++/**
++ * Close every stale connect.html page whose relay port is no longer listening.
++ *
++ * @param opts.dryRun - collect/log decisions but close nothing.
++ * @param opts.delayMs - wait before probing so a dying subprocess releases its port.
++ * @returns counts of closed pages and kept-live pages.
++ */
++export async function sweepStaleConnectPages(
++  opts?: { dryRun?: boolean; delayMs?: number },
++): Promise<{ closed: string[]; keptLive: number }> {
++  const dryRun = opts?.dryRun === true
++  const delayMs = opts?.delayMs ?? 750
++  const closed: string[] = []
++  let keptLive = 0
++  const start = Date.now()
++  try {
++    if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs))
++    diag(`SWEEP begin dryRun=${dryRun}`)
++
++    let refs: TabRef[]
++    try {
++      const remaining = Math.max(5000, TOTAL_BUDGET_MS - (Date.now() - start))
++      refs = enumerateTabs(remaining)
++    } catch (error) {
++      consecutiveEnumFailures += 1
++      diag(`SWEEP enumerate failed: ${String(error)}`)
++      if (consecutiveEnumFailures >= 3) {
++        diag(`SWEEP WARN: ${consecutiveEnumFailures} consecutive enumeration failures — sweeper degraded`)
++      }
++      return { closed, keptLive }
++    }
++    consecutiveEnumFailures = 0
++
++    // Collect connect pages grouped by window, resolving their relay ports.
++    const byWindow = new Map<number, TabRef[]>()
++    for (const ref of refs) {
++      if (!CONNECT_RE.test(ref.url)) continue
++      const port = extractPort(ref.url)
++      if (port === undefined) {
++        diag('SWEEP SKIP no-loopback-relay-port')
++        continue
++      }
++      ref.port = port
++      const bucket = byWindow.get(ref.windowIndex)
++      if (bucket === undefined) {
++        byWindow.set(ref.windowIndex, [ref])
++      } else {
++        bucket.push(ref)
++      }
++    }
++
++    for (const [windowIndex, tabs] of byWindow) {
++      // Descending tab order so indices do not shift under us as we close.
++      tabs.sort((a, b) => b.tabIndex - a.tabIndex)
++      for (const tab of tabs) {
++        if (Date.now() - start > TOTAL_BUDGET_MS) {
++          diag('SWEEP budget exceeded')
++          return { closed, keptLive }
++        }
++        const port = tab.port
++        if (port === undefined) continue
++        const live = portListening(port)
++        if (live) {
++          keptLive += 1
++          diag(`SWEEP KEEP port=${tab.port}`)
++          continue
++        }
++        // Log path only — never the query string (it embeds the token).
++        diag(`SWEEP CLOSE url=/connect.html port=${tab.port} win=${windowIndex} tab=${tab.tabIndex}`)
++        if (!dryRun) {
++          closed.push(String(tab.port))
++          // Preferred: close by exact URL via a whose-clause. The URL embeds a
++          // unique relay port, so only the stale page can match — drift in the
++          // user's tab strip cannot redirect it onto a personal tab.
++          const whoCmd =
++            `tell application "Google Chrome" to close (every tab of every window whose URL is ${appleQuote(tab.url)})`
++          try {
++            execSync(`osascript -e ${JSON.stringify(whoCmd)}`, { timeout: 5000 })
++          } catch (whoError) {
++            diag(`SWEEP whose-close failed: ${String(whoError)}`)
++            // One retry for transient osascript failures.
++            try {
++              execSync(`osascript -e ${JSON.stringify(whoCmd)}`, { timeout: 5000 })
++            } catch (err2) {
++              diag(`SWEEP close failed: ${String(err2)}`)
++            }
++          }
++        }
++      }
++    }
++
++    diag(`SWEEP done closed=${closed.length} keptLive=${keptLive}`)
++  } catch (error) {
++    diag(`SWEEP error: ${String(error)}`)
++  }
++  return { closed, keptLive }
++}
+diff --git a/packages/mcp/mcp-client/src/connection.ts b/packages/mcp/mcp-client/src/connection.ts
+index f452e3a81..cfd52432f 100644
+--- a/packages/mcp/mcp-client/src/connection.ts
++++ b/packages/mcp/mcp-client/src/connection.ts
+@@ -162,7 +162,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
+   function enqueueSync(generation: Client, syncOpts: ToolBridgeOptions = opts): Promise<void> {
+     const run = syncChain.then(async () => {
+       if (!isCurrent(generation)) return
+-      disposers = await syncTools(generation, ctx, syncOpts, disposers)
++      disposers = await syncTools(generation, ctx, syncOpts, disposers, () => Promise.resolve(generation))
+     })
+     // The chain tail must survive a failed sync; the enqueuing caller owns reporting.
+     syncChain = run.catch(() => {})
+diff --git a/packages/mcp/mcp-client/src/diag.ts b/packages/mcp/mcp-client/src/diag.ts
+new file mode 100644
+index 000000000..16eca96b6
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/diag.ts
+@@ -0,0 +1,23 @@
++/**
++ * Minimal file-backed diagnostics for the per-agent browser provisioning.
++ *
++ * The Cordis logger output is not reliably observable from outside the process
++ * (it is level-filtered and routed to a sink that does not reach stdout/stderr),
++ * so this helper appends plain lines to a known file. Used only to diagnose the
++ * subagent tab-lifecycle behaviour; harmless if the file cannot be written.
++ */
++
++import { appendFileSync } from 'node:fs'
++import { homedir } from 'node:os'
++import { join } from 'node:path'
++
++const FILE = join(homedir(), '.dsh', 'mcp-diag.log')
++
++/** Append one timestamped diagnostic line to ~/.dsh/mcp-diag.log. */
++export function diag(msg: string): void {
++  try {
++    appendFileSync(FILE, `${new Date().toISOString()} ${msg}\n`)
++  } catch {
++    // Diagnostics must never break provisioning.
++  }
++}
+diff --git a/packages/mcp/mcp-client/src/index.ts b/packages/mcp/mcp-client/src/index.ts
+index 5a2a52f55..df0be6003 100644
+--- a/packages/mcp/mcp-client/src/index.ts
++++ b/packages/mcp/mcp-client/src/index.ts
+@@ -17,6 +17,8 @@ import type { Context } from '@deepseek-ai/cordis'
+ import z from '@deepseek-ai/schemastery'
+ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
+ import { RECONNECT_DEFAULTS, resolveReconnectPolicy, startConnection } from './connection.ts'
++import { startLazyConnection } from './lazy.ts'
++import { provisionPerAgent } from './provision.ts'
+ import type { ReconnectConfig } from './connection.ts'
+ // Side-effect type import: declaration-merges `ctx.tools` onto Context.
+ import type {} from '@deepseek-ai/dsh-tools'
+@@ -70,6 +72,20 @@ export interface StdioConfig {
+   failOnStartupError: boolean
+   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
+   reconnect?: ReconnectConfig
++  /** Lazily connect: discover tools at startup, then disconnect after idle; reconnect on demand. */
++  lazy?: boolean
++  /** Idle window in ms before a lazy connection disconnects (default 64000). */
++  lazyIdleTimeoutMs?: number
++  /** Provision one connection PER AGENT (instead of one shared). */
++  perAgent?: boolean
++  /** Deprecated: previously narrowed which preset's agents got a connection; per-agent mode is now universal. Ignored. */
++  preset?: string
++  /** Defer tool discovery until first use: register a wake tool instead of connecting at startup. */
++  deferDiscovery?: boolean
++  /** Internal: close this agent's owned tabs on dispose (set for subagents). Not user-configurable. */
++  autoCloseTabsOnDispose?: boolean
++  /** Global cap on simultaneously-live browser connections across all agents (effective default 3). */
++  maxConcurrentBrowsers?: number
+ }
+ 
+ /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
+@@ -92,6 +108,20 @@ export interface StreamableHttpConfig {
+   failOnStartupError: boolean
+   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
+   reconnect?: ReconnectConfig
++  /** Lazily connect: discover tools at startup, then disconnect after idle; reconnect on demand. */
++  lazy?: boolean
++  /** Idle window in ms before a lazy connection disconnects (default 64000). */
++  lazyIdleTimeoutMs?: number
++  /** Provision one connection PER AGENT (instead of one shared). */
++  perAgent?: boolean
++  /** Deprecated: previously narrowed which preset's agents got a connection; per-agent mode is now universal. Ignored. */
++  preset?: string
++  /** Defer tool discovery until first use: register a wake tool instead of connecting at startup. */
++  deferDiscovery?: boolean
++  /** Internal: close this agent's owned tabs on dispose (set for subagents). Not user-configurable. */
++  autoCloseTabsOnDispose?: boolean
++  /** Global cap on simultaneously-live browser connections across all agents (effective default 3). */
++  maxConcurrentBrowsers?: number
+ }
+ 
+ /** Configuration for one stdio or Streamable HTTP MCP server. */
+@@ -115,6 +145,11 @@ export const Config = z.union([
+     toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
+     failOnStartupError: z.boolean().default(false),
+     reconnect: Reconnect,
++    lazy: z.boolean().default(false),
++    lazyIdleTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS),
++    perAgent: z.boolean().default(false),
++    deferDiscovery: z.boolean().default(false),
++    maxConcurrentBrowsers: z.number().min(1).max(64).default(3),
+   }),
+   z.object({
+     transport: z.const('streamable-http'),
+@@ -124,6 +159,11 @@ export const Config = z.union([
+     toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
+     failOnStartupError: z.boolean().default(false),
+     reconnect: Reconnect,
++    lazy: z.boolean().default(false),
++    lazyIdleTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS),
++    perAgent: z.boolean().default(false),
++    deferDiscovery: z.boolean().default(false),
++    maxConcurrentBrowsers: z.number().min(1).max(64).default(3),
+   }),
+ ]) as unknown as z<Config>
+ 
+@@ -138,6 +178,13 @@ export const Config = z.union([
+  * @returns startup readiness after connection and initial tool discovery settle.
+  */
+ export async function apply(ctx: Context, config: Config): Promise<void> {
++  // Per-agent mode: provision one connection per matching agent instead of one
++  // shared connection. Branches before the shared reservation/connection path.
++  if (config.perAgent === true) {
++    provisionPerAgent(ctx, config)
++    return
++  }
++
+   // Fail loud at load: reconnect misconfiguration (including programmatic
+   // construction that bypassed Schemastery) rejects THIS instance before any
+   // effect registers.
+@@ -163,7 +210,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+   // The supervisor owns the client/transport generations, the reconnect
+   // loop, and the live tool registrations; disposal stops reconnection,
+   // quiesces in-flight work, and unregisters the current generation.
+-  const connection = startConnection(ctx, config, reconnect)
++  const connection = config.lazy === true
++    ? startLazyConnection(ctx, config)
++    : startConnection(ctx, config, reconnect)
+ 
+   ctx.effect(() => {
+     return () => connection.dispose()
+diff --git a/packages/mcp/mcp-client/src/lazy.ts b/packages/mcp/mcp-client/src/lazy.ts
+new file mode 100644
+index 000000000..efce9cb1e
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/lazy.ts
+@@ -0,0 +1,475 @@
++/**
++ * Lazy MCP connection controller.
++ *
++ * Unlike the eager supervisor (connection.ts), which keeps one server process
++ * alive for the plugin's lifetime, this controller connects only long enough to
++ * discover and register the server's tools at startup, then disconnects after a
++ * configurable idle window. A tool call re-establishes the connection on demand,
++ * forwards the call, and re-arms the idle timer — so an idle session holds no
++ * resident server process while an active one pays only while it browses.
++ *
++ * Tool SIGNATURES stay registered across suspensions; only the live transport is
++ * torn down and re-established. Executors reach the live client through an
++ * `acquire()` closure rather than a fixed generation, so a resumed connection is
++ * transparent to already-registered tools.
++ *
++ * @module
++ */
++
++import { Client } from '@modelcontextprotocol/sdk/client/index.js'
++import type { Context } from '@deepseek-ai/cordis'
++import { createTransport } from './transport.ts'
++import { syncTools, callToolUncached, extractText } from './tools.ts'
++import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
++import { TabTracker, parseTabList } from './tabTracker.ts'
++import type { Config } from './index.ts'
++import { diag } from './diag.ts'
++import { sweepStaleConnectPages } from './chromeSweep.ts'
++
++/** Grace period for a transport-owned close signal during teardown. */
++const GENERATION_CLOSE_TIMEOUT_MS = 6500
++
++/** Overall budget for best-effort tab cleanup during dispose. */
++const TAB_CLEANUP_TIMEOUT_MS = 70000
++
++/**
++ * Upper bound on how long an auto-close agent's connection may stay alive
++ * without activity before its tabs are closed and the connection released.
++ * Guards against abnormal termination where dispose() never fires. Kept short
++ * (15 min) so tabs stranded by a crash or an abrupt cancellation are reclaimed
++ * promptly; an active agent re-arms the timer on every tool call, so this never
++ * closes a working agent's tabs prematurely.
++ */
++const AUTO_CLOSE_FALLBACK_IDLE_MS = 900000
++
++/**
++ * Global ceiling on simultaneously-LIVE browser connections across all agents.
++ * One shared Chrome window cannot sustain hundreds of concurrent per-agent
++ * contexts (index collisions on the shared tab strip, relay degradation, and
++ * cleanup races collapse under load). This cap makes overflow IMPOSSIBLE by
++ * construction: excess agents get a polite "busy" reply instead of spawning
++ * another subprocess/context. Configured once at provisioning.
++ */
++let maxLiveConnections = 3
++let liveConnections = 0
++
++/** Configure the global concurrency ceiling (call once at provisioning). */
++export function configureConcurrency(max: number): void {
++  maxLiveConnections = Math.max(1, Math.floor(max))
++}
++
++/** Consume one live-connection slot; false when the ceiling is already met. */
++function tryTakeSlot(): boolean {
++  if (liveConnections >= maxLiveConnections) return false
++  liveConnections += 1
++  return true
++}
++
++/** Release one live-connection slot. */
++function releaseSlot(): void {
++  if (liveConnections > 0) liveConnections -= 1
++}
++
++/**
++ * Global FIFO lock serializing tab cleanup across ALL agents. Multiple agents'
++ * closeAllTabs running at once collide on the shared Chrome tab strip: one
++ * agent's index-based close shifts physical tabs while another is closing,
++ * stranding connect pages. Making cleanup mutually exclusive removes that race.
++ */
++let cleanupTail: Promise<void> = Promise.resolve()
++
++/** Run `fn` exclusively: no two agents' cleanup runs overlap. */
++async function withCleanupLock(fn: () => Promise<void>): Promise<void> {
++  const prev = cleanupTail
++  let release!: () => void
++  cleanupTail = new Promise<void>((resolve) => { release = resolve })
++  await prev
++  try {
++    await fn()
++  } finally {
++    release()
++  }
++}
++
++/** Outcome of the startup connect + tool discovery, for startup-await semantics. */
++export interface ConnectionOutcome {
++  error?: unknown
++}
++
++/** Handle for one plugin instance's lazy connection. */
++export interface ConnectionHandle {
++  /** Settles when the startup connect + tool discovery completes (success or failure). */
++  ready: Promise<ConnectionOutcome>
++  /** Clear the idle timer, close any live transport, and unregister every tool. */
++  dispose(): Promise<void>
++}
++
++/** Race a promise against a timeout so teardown never stalls on a hung op. */
++function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
++  return new Promise((resolve, reject) => {
++    const timer = setTimeout(() => reject(new Error('timed out')), ms)
++    timer.unref()
++    void promise.then(
++      (value) => { clearTimeout(timer); resolve(value) },
++      (error) => { clearTimeout(timer); reject(error) },
++    )
++  })
++}
++
++/** Wait for a transport-owned close signal without wedging teardown forever. */
++function waitForClose(closed: Promise<void>): Promise<boolean> {
++  return new Promise((resolve) => {
++    const t = setTimeout(() => resolve(false), GENERATION_CLOSE_TIMEOUT_MS)
++    t.unref()
++    void closed.then(() => {
++      clearTimeout(t)
++      resolve(true)
++    })
++  })
++}
++
++/**
++ * Start a lazy supervised connection for one MCP server.
++ *
++ * @param ctx - Cordis context providing the `tools` registry and logger.
++ * @param config - Resolved plugin config selecting the transport and server identity.
++ * @returns Handle with a `ready` promise for startup-await and a `dispose` for teardown.
++ */
++export function startLazyConnection(
++  ctx: Context,
++  config: Config & { lazyIdleTimeoutMs?: number; autoCloseTabsOnDispose?: boolean },
++): ConnectionHandle {
++  const label = `mcp-client(${config.serverName})`
++  // Per-agent tab ownership tracker fed by the tool-result observer below.
++  const tracker = new TabTracker()
++  const opts: ToolBridgeOptions = {
++    registrationFailure: 'contain',
++    serverName: config.serverName,
++    toolCallTimeoutMs: config.toolCallTimeoutMs,
++    onToolResult: (rawName, args, text) => tracker.observe(rawName, args, text),
++    redactSecrets: [
++      config.transport === 'stdio' ? config.env?.PLAYWRIGHT_MCP_EXTENSION_TOKEN : undefined,
++    ].filter((v): v is string => Boolean(v)),
++  }
++  const startupOpts: ToolBridgeOptions = config.failOnStartupError
++    ? { ...opts, registrationFailure: 'throw' }
++    : opts
++  const idleTimeoutMs = config.lazyIdleTimeoutMs ?? 52000
++
++  let disposed = false
++  /** The live connected client executors use; undefined while suspended. */
++  let liveClient: Client | undefined
++  let liveClosed: Promise<void> | undefined
++  /** Live tool registrations owned by this server; survives suspensions. */
++  let disposers: ToolDisposers = new Map()
++  let idleTimer: NodeJS.Timeout | undefined
++  /** Guards concurrent reconnects so only one connection is established at a time. */
++  let connecting: Promise<Client> | undefined
++  /** True once a live connection has been established at least once. */
++  let everConnected = false
++
++  function clearIdle(): void {
++    if (idleTimer !== undefined) {
++      clearTimeout(idleTimer)
++      idleTimer = undefined
++    }
++  }
++
++  function armIdle(): void {
++    clearIdle()
++    if (config.autoCloseTabsOnDispose === true) {
++      // Auto-close agents keep their connection alive so their tabs stay
++      // reachable for cleanup at dispose. But if dispose never fires (abnormal
++      // termination), do not let the connection and its tabs persist forever:
++      // after an extended inactivity window, close the tabs and release the
++      // connection so resources are reclaimed and no context is left stranded.
++      idleTimer = setTimeout(() => {
++        void (async () => {
++          await closeAllTabs()
++          await suspend()
++          // Chrome-level sweep for abnormal-termination stranding.
++          await sweepStaleConnectPages()
++        })()
++      }, AUTO_CLOSE_FALLBACK_IDLE_MS)
++      idleTimer.unref()
++      return
++    }
++    idleTimer = setTimeout(() => { void suspend() }, idleTimeoutMs)
++    idleTimer.unref()
++  }
++
++  /** Tear down the live transport (subprocess) unconditionally. */
++  async function teardownLive(): Promise<void> {
++    const cur = liveClient
++    const curClosed = liveClosed
++    liveClient = undefined
++    liveClosed = undefined
++    if (cur !== undefined) {
++      releaseSlot()
++      try { await cur.close() } catch { /* transport already gone */ }
++      if (curClosed !== undefined) await waitForClose(curClosed)
++      ctx.logger.info(`${label}: idle — disconnected`)
++    }
++  }
++
++  /** Tear down the live transport (subprocess) but keep tool signatures registered. */
++  async function suspend(): Promise<void> {
++    if (disposed) return
++    await teardownLive()
++  }
++
++  /** Establish a fresh live client without re-syncing tools (already registered). */
++  async function doConnect(): Promise<Client> {
++    const gen = new Client(
++      { name: 'dsh-mcp-client', version: '0.0.1' },
++      { capabilities: {} },
++    )
++    const closed: PromiseWithResolvers<void> = Promise.withResolvers()
++    gen.onclose = () => {
++      closed.resolve()
++      if (liveClient === gen) {
++        liveClient = undefined
++        liveClosed = undefined
++      }
++    }
++    liveClient = gen
++    liveClosed = closed.promise
++    try {
++      await gen.connect(createTransport(config))
++      everConnected = true
++      diag(`${label}: CONNECTED on-demand`)
++      ctx.logger.info(`${label}: connected on demand`)
++      armIdle()
++      return gen
++    } catch (error) {
++      liveClient = undefined
++      liveClosed = undefined
++      try { await gen.close() } catch { /* already gone */ }
++      throw error
++    }
++  }
++
++  /** Return a live client, reconnecting on demand; re-arm the idle timer. */
++  async function acquire(): Promise<Client> {
++    if (disposed) throw new Error(`${label}: disposed`)
++    if (liveClient !== undefined) {
++      armIdle()
++      return liveClient
++    }
++    if (connecting !== undefined) return connecting
++    connecting = doConnect().finally(() => { connecting = undefined })
++    return connecting
++  }
++
++  /** Connect once and discover/register the server's tools; returns tool count. */
++  async function connectAndDiscover(): Promise<number> {
++    if (disposed) throw new Error(`${label}: disposed`)
++    const gen = new Client(
++      { name: 'dsh-mcp-client', version: '0.0.1' },
++      { capabilities: {} },
++    )
++    const closed: PromiseWithResolvers<void> = Promise.withResolvers()
++    gen.onclose = () => {
++      closed.resolve()
++      if (liveClient === gen) {
++        liveClient = undefined
++        liveClosed = undefined
++      }
++    }
++    liveClient = gen
++    liveClosed = closed.promise
++    try {
++      await gen.connect(createTransport(config))
++      everConnected = true
++      diag(`${label}: CONNECTED discover`)
++      disposers = await syncTools(gen, ctx, startupOpts, disposers, acquire)
++      armIdle()
++      return disposers.size
++    } catch (error) {
++      const cur = liveClient
++      const curClosed = liveClosed
++      liveClient = undefined
++      liveClosed = undefined
++      if (cur !== undefined) {
++        try { await cur.close() } catch { /* already gone */ }
++        if (curClosed !== undefined) await waitForClose(curClosed)
++      }
++      throw error
++    }
++  }
++
++  let readyPromise: Promise<ConnectionOutcome>
++  let wakeDisposer: (() => void) | undefined
++
++  if (config.deferDiscovery === true) {
++    // Deferred discovery: do NOT connect at startup. Register a single wake
++    // tool; its first call connects, discovers, and registers the real tools.
++    // This keeps an agent that never browses from spawning any subprocess.
++    const wakeName = `mcp__${config.serverName}__browser_wake`
++    wakeDisposer = ctx.tools.register({
++      name: wakeName,
++      description: 'Load this agent\'s browser tools. Call once before using browser tools.',
++      parameters: { type: 'object', properties: {}, additionalProperties: false },
++      output: {
++        schema: {
++          type: 'object',
++          properties: { content: { type: 'array', items: {} } },
++          required: ['content'],
++          additionalProperties: false,
++        },
++        render(_args, value) {
++          const result = value as { content?: Array<{ text?: string }> }
++          const text = Array.isArray(result?.content)
++            ? result.content.map(b => b?.text ?? '').join('\n')
++            : String(value)
++          return [{ type: 'text', text }]
++        },
++      },
++      execute: async () => {
++        // Reuse an already-live connection instead of spinning up a NEW context.
++        // Calling connectAndDiscover() again would create a fresh Playwright
++        // context and strand the previous one's tabs (per-context isolation),
++        // which is exactly how runaway tab explosions happen.
++        if (liveClient !== undefined) {
++          return { content: [{ type: 'text', text: `Browser already connected with ${disposers.size} tools.` }] }
++        }
++        // Hard global ceiling: never let more than maxLiveConnections browser
++        // sessions be live at once. Overflowing the shared Chrome window is what
++        // floods the tab strip and strands connect pages, so refuse politely.
++        if (!tryTakeSlot()) {
++          return { content: [{ type: 'text', text: `Busy: ${liveConnections}/${maxLiveConnections} browser sessions already active. Try again shortly.` }] }
++        }
++        try {
++          const count = await connectAndDiscover()
++          return { content: [{ type: 'text', text: `Loaded ${count} browser tools.` }] }
++        } catch (error) {
++          releaseSlot()
++          throw error
++        }
++      },
++    })
++    readyPromise = Promise.resolve({})
++  } else {
++    readyPromise = (async (): Promise<ConnectionOutcome> => {
++      try {
++        await connectAndDiscover()
++        return {}
++      } catch (error) {
++        return { error }
++      }
++    })()
++  }
++
++  /**
++   * Best-effort close of every tab in this agent's own browser context.
++   *
++   * Runs only when `autoCloseTabsOnDispose` is set (subagents). In extension
++   * mode each agent's Playwright context is isolated to its own pages, so every
++   * tab it lists belongs to this agent — closing them all can never touch the
++   * user's personal tabs. The connection is kept alive until dispose (idle
++   * suspension is skipped for these agents), so the live client can still see
++   * and close them. Bounded by a timeout so dispose never wedges.
++   */
++  async function closeAllTabs(): Promise<void> {
++    if (config.autoCloseTabsOnDispose !== true) {
++      diag(`${label}: CLOSEALL skipped (autoCloseTabsOnDispose!=true)`)
++      return
++    }
++    if (!everConnected) {
++      diag(`${label}: CLOSEALL skipped (never connected)`)
++      return
++    }
++    // Serialize cleanup across all agents so index-based closes never collide
++    // on the shared tab strip. Retry once inside the lock: a transient MCP
++    // timeout must not leak an agent's tabs.
++    await withCleanupLock(async () => {
++      for (let attempt = 1; attempt <= 2; attempt++) {
++        const ok = await closeAttempt()
++        if (ok) return
++        diag(`${label}: CLOSEALL attempt ${attempt} failed, retrying`)
++      }
++    })
++  }
++
++  async function closeAttempt(): Promise<boolean> {
++    let client: Client
++    try {
++      client = await withTimeout(acquire(), TAB_CLEANUP_TIMEOUT_MS)
++    } catch (error) {
++      diag(`${label}: CLOSEALL could not acquire client: ${String(error)}`)
++      return false
++    }
++    const stubExec = { signal: undefined } as unknown as Parameters<typeof callToolUncached>[3]
++    const deadline = Date.now() + TAB_CLEANUP_TIMEOUT_MS
++    try {
++      // Phase 1 — converge on CONTENT tabs (everything except the extension
++      // connect page). Absorb drift/reordering; stall detection stops us
++      // spinning on a tab that will not close.
++      let pass = 0
++      let prevKeys: string | undefined
++      while (Date.now() < deadline) {
++        pass++
++        const listResult = await callToolUncached(client, 'browser_tabs', { action: 'list' }, stubExec, opts)
++        const listText = extractText(Array.isArray(listResult.content) ? listResult.content : [], 'browser_tabs')
++        const tabs = parseTabList(listText)
++        const content = tabs.filter(tab => !tab.url.includes('/connect.html'))
++        const indices = content.map(tab => tab.index).sort((a, b) => b - a)
++        if (indices.length === 0) break
++        const keys = content.map(tab => `${tab.index}|${tab.url}`).join(',')
++        if (keys === prevKeys) {
++          diag(`${label}: CLOSEALL stalled on content after pass ${pass}`)
++          break
++        }
++        prevKeys = keys
++        diag(`${label}: CLOSEALL pass ${pass} closing ${indices.length} content tab(s): [${indices.join(',')}]`)
++        for (const index of indices) {
++          if (Date.now() > deadline) break
++          await callToolUncached(client, 'browser_tabs', { action: 'close', index }, stubExec, opts)
++        }
++      }
++      // Phase 2 — best-effort close of any remaining extension connect pages.
++      // They can be recreated while the connection is alive, so do not spin;
++      // the subsequent subprocess teardown finalises their removal.
++      const listResult2 = await callToolUncached(client, 'browser_tabs', { action: 'list' }, stubExec, opts)
++      const listText2 = extractText(Array.isArray(listResult2.content) ? listResult2.content : [], 'browser_tabs')
++      const connects = parseTabList(listText2)
++        .filter(tab => tab.url.includes('/connect.html'))
++        .map(tab => tab.index)
++        .sort((a, b) => b - a)
++      if (connects.length > 0) {
++        diag(`${label}: CLOSEALL closing ${connects.length} connect page(s): [${connects.join(',')}]`)
++        for (const index of connects) {
++          if (Date.now() > deadline) break
++          await callToolUncached(client, 'browser_tabs', { action: 'close', index }, stubExec, opts)
++        }
++      }
++      diag(`${label}: CLOSEALL done`)
++      return true
++    } catch (error) {
++      diag(`${label}: CLOSEALL failed: ${String(error)}`)
++      return false
++    }
++  }
++
++  return {
++    ready: readyPromise,
++    async dispose(): Promise<void> {
++      diag(`${label}: DISPOSE begin (everConnected=${everConnected})`)
++      await closeAllTabs()
++      disposed = true
++      clearIdle()
++      await teardownLive()
++      // Chrome-level sweep: close any stale connect page whose relay port is
++      // dead (handles normal dispose, force-kill stranding, and crashes).
++      const sweepResult = await sweepStaleConnectPages()
++      if (sweepResult.keptLive > 0) {
++        // A live relay may still be releasing its port; retry shortly after.
++        const retryTimer = setTimeout(() => { void sweepStaleConnectPages({ delayMs: 1000 }) }, 5000)
++        retryTimer.unref()
++      }
++      if (wakeDisposer !== undefined) wakeDisposer()
++      for (const dispose of disposers.values()) dispose()
++      disposers = new Map()
++    },
++  }
++}
+diff --git a/packages/mcp/mcp-client/src/provision.ts b/packages/mcp/mcp-client/src/provision.ts
+new file mode 100644
+index 000000000..a238093e9
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/provision.ts
+@@ -0,0 +1,101 @@
++/**
++ * Per-agent MCP provisioning.
++ *
++ * The ordinary mcp-client plugin (`apply`) connects ONE MCP server for the
++ * whole process — right for a shared capability, wrong when each agent must
++ * have its OWN isolated instance (its own serverName, its own transport
++ * subprocess, its own tab group). This module provisions one lazy connection
++ * PER AGENT instead.
++ *
++ * Provisioning is UNIVERSAL: every agent — on any preset — receives its own
++ * connection when it is created, and that connection is torn down when the
++ * agent leaves. Browser capability therefore follows the agent regardless of
++ * which persona it sits on; switching presets never forfeits it.
++ *
++ * Tools register through the AGENT's scope context (`agent.ctx`), so each
++ * agent sees only its own server-qualified tool set — no cross-agent
++ * contention on one transport.
++ *
++ * @module @deepseek-ai/dsh-mcp-client/provision
++ */
++
++import type { Context } from '@deepseek-ai/cordis'
++import { startLazyConnection, configureConcurrency, type ConnectionHandle } from './lazy.ts'
++import type { Config } from './index.ts'
++import { diag } from './diag.ts'
++import { sweepStaleConnectPages } from './chromeSweep.ts'
++
++/** Characters permitted in an MCP serverName (`[A-Za-z0-9_-]{1,32}`). */
++const SAFE_CHARS = /[^A-Za-z0-9_-]/g
++
++/** Cap on the prefixed portion so the trailing entropy always fits under 32 chars. */
++const PREFIX_BUDGET = 24
++
++/**
++ * Mint a unique serverName for one agent's connection.
++ *
++ * Combines a fixed `brws` tag and a sanitized agent id for readability with a
++ * time-based suffix for uniqueness across recreations of the same agent id.
++ * Always matches `[A-Za-z0-9_-]{1,32}`.
++ */
++function mintServerName(agentId: string): string {
++  const base = `brws_${agentId.replace(SAFE_CHARS, '_')}`
++  const prefix = base.slice(0, PREFIX_BUDGET)
++  const entropy = Date.now().toString(36).slice(-6)
++  return `${prefix}_${entropy}`.slice(0, 32)
++}
++
++/**
++ * Provision one lazy MCP connection per agent.
++ *
++ * Listens on the host plane so every agent — parents and subagents alike —
++ * is seen. Each agent receives its own connection with its own serverName;
++ * tools register into that agent's scope only.
++ *
++ * @param ctx - host plugin context.
++ * @param config - resolved MCP server config plus `perAgent`/`deferDiscovery`.
++ */
++export function provisionPerAgent(ctx: Context, config: Config): void {
++  const connections = new Map<string, ConnectionHandle>()
++
++  // Apply the global concurrency ceiling once. Excess agents' wake calls are
++  // refused politely instead of overflowing the shared Chrome window.
++  configureConcurrency(config.maxConcurrentBrowsers ?? 3)
++
++  // Fire-and-forget init sweep: clear any stale connect pages left stranded by
++  // a previous force-kill or crash before this process started.
++  void sweepStaleConnectPages()
++
++  ctx.on('agent/created', ({ agent }: { agent: { id: string; ctx: Context; session?: { header?: { origin?: string } } } }) => {
++    const serverName = mintServerName(agent.id)
++    // Every agent releases its browser tabs when it leaves. Each agent's
++    // Playwright context is isolated to its own pages, so closing all tabs in
++    // that context on dispose is safe and never touches another agent's or the
++    // user's personal tabs.
++    diag(`PROVISION agent=${agent.id} origin=${agent.session?.header?.origin ?? '<none>'} autoCloseTabsOnDispose=true serverName=${serverName}`)
++    const conn = startLazyConnection(agent.ctx, { ...config, serverName, autoCloseTabsOnDispose: true })
++    connections.set(agent.id, conn)
++  })
++
++  ctx.on('agent/disposed', ({ agent }: { agent: { id: string } }) => {
++    const conn = connections.get(agent.id)
++    if (conn === undefined) {
++      diag(`DISPOSE agent=${agent.id} no connection tracked`)
++      return
++    }
++    connections.delete(agent.id)
++    diag(`DISPOSE agent=${agent.id} -> disposing connection`)
++    void conn.dispose()
++  })
++
++  // Shutdown safety net: when this context is torn down (graceful stop),
++  // dispose every outstanding connection so no agent's tabs are left stranded.
++  ctx.effect(() => {
++    return () => {
++      for (const conn of connections.values()) {
++        void conn.dispose()
++      }
++      connections.clear()
++    }
++  }, 'mcp-client.provision')
++}
+diff --git a/packages/mcp/mcp-client/src/tabTracker.ts b/packages/mcp/mcp-client/src/tabTracker.ts
+new file mode 100644
+index 000000000..b35ef3984
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/tabTracker.ts
+@@ -0,0 +1,105 @@
++/**
++ * Per-agent browser tab ownership tracking.
++ *
++ * In extension mode (@playwright/mcp `--extension`) every agent drives the
++ * SAME real Chrome, so agent tabs and the user's personal tabs coexist with no
++ * hard isolation. Blindly closing "all tabs" on dispose would therefore also
++ * close the user's personal tabs — unacceptable.
++ *
++ * This module solves that by tracking which tabs a SPECIFIC agent explicitly
++ * opened (via `browser_tabs` with `action: "new"`) and exposing exactly those
++ * fingerprints for deterministic cleanup on dispose. Ownership is attributed
++ * narrowly — only tabs that appear immediately after this agent's own
++ * `action: "new"` call — so it never claims a personal tab the user opened
++ * during the task. Popup tabs are consequently NOT claimed (they may remain),
++ * which is the deliberate safety/conservatism tradeoff.
++ *
++ * @module
++ */
++
++/** One parsed tab entry from a `browser_tabs` result. */
++export interface TabIdentity {
++  /** Positional index used by `browser_tabs` close/select. */
++  index: number
++  /** Page title. */
++  title: string
++  /** Page URL. */
++  url: string
++}
++
++/** Fingerprint delimiter — separates URL and title in the ownership key. */
++const FP_SEP = '\u0000'
++
++/** Fingerprint for one tab: URL + title. Stable across index shifts. */
++export function tabFingerprint(tab: Pick<TabIdentity, 'url' | 'title'>): string {
++  return `${tab.url}${FP_SEP}${tab.title}`
++}
++
++/**
++ * Parse the markdown tab list produced by `browser_tabs`.
++ *
++ * Format (from Playwright MCP `renderTabsMarkdown`):
++ * ```
++ * - 0: [Title](https://example.com)
++ * - 1: (current) [Another](https://foo.example)
++ * - 2: [Crash] [Broken](about:blank)
++ * ```
++ */
++export function parseTabList(text: string): TabIdentity[] {
++  const tabs: TabIdentity[] = []
++  const linePattern = /^- (\d+):( \(current\))?( \[crashed\])? \[(.*)\]\((.*)\)$/
++  for (const rawLine of text.split('\n')) {
++    const line = rawLine.trim()
++    const match = linePattern.exec(line)
++    if (!match) continue
++    tabs.push({
++      index: Number(match[1]),
++      title: match[4] ?? '',
++      url: match[5] ?? '',
++    })
++  }
++  return tabs
++}
++
++/**
++ * Records which tabs one agent opened and answers ownership queries.
++ *
++ * Observation is driven by the tool-result observer wired into the MCP tool
++ * bridge: every successful `browser_tabs` call hands its rendered tab list to
++ * {@link observe}. When the call was an `action: "new"`, any tab present now
++ * but absent from the previous observed list is attributed to this agent.
++ */
++export class TabTracker {
++  /** Fingerprints of tabs this agent explicitly opened. */
++  private readonly owned = new Set<string>()
++  /** Fingerprints from the most recently observed tab list. */
++  private lastSeen = new Set<string>()
++
++  /** True when no tab has been attributed to this agent yet. */
++  isEmpty(): boolean {
++    return this.owned.size === 0
++  }
++
++  /**
++   * Feed one tool-call result into the tracker.
++   *
++   * @param rawName - raw MCP tool name (must equal `browser_tabs` to matter).
++   * @param args - the tool arguments as sent on the wire.
++   * @param resultText - rendered text of the tool result.
++   */
++  observe(rawName: string, args: Record<string, unknown>, resultText: string): void {
++    if (rawName !== 'browser_tabs') return
++    const current = new Set(parseTabList(resultText).map(tabFingerprint))
++    if (args.action === 'new') {
++      for (const fp of current) {
++        if (!this.lastSeen.has(fp)) this.owned.add(fp)
++      }
++    }
++    this.lastSeen = current
++  }
++
++  /** True when the given fingerprint belongs to this agent. */
++  isOwned(fingerprint: string): boolean {
++    return this.owned.has(fingerprint)
++  }
++}
+diff --git a/packages/mcp/mcp-client/src/tools.ts b/packages/mcp/mcp-client/src/tools.ts
+index 8c4780f71..b19eccb32 100644
+--- a/packages/mcp/mcp-client/src/tools.ts
++++ b/packages/mcp/mcp-client/src/tools.ts
+@@ -24,6 +24,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+ import type { ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+ import { assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
+ import type { JsonSchemaNode, JsonValue } from '@deepseek-ai/dsh-tools'
++import { parseTabList } from './tabTracker.ts'
+ 
+ /** Resolved options relevant to tool bridging. */
+ export interface ToolBridgeOptions {
+@@ -31,6 +32,23 @@ export interface ToolBridgeOptions {
+   registrationFailure: 'contain' | 'throw'
+   serverName: string
+   toolCallTimeoutMs: number
++  /**
++   * Invoked after each successful tool call with the raw MCP tool name, the
++   * arguments as sent on the wire, and the extracted result text. Used by the
++   * per-agent tab tracker to observe `browser_tabs` outcomes.
++   */
++  onToolResult?: (rawName: string, args: Record<string, unknown>, text: string) => void
++  /**
++   * Maximum number of tabs an agent may hold open in its own context before
++   * tab-creating operations are refused. Safety valve against runaway loops.
++   */
++  maxTabs?: number
++  /**
++   * Secret values to redact from any tool-result text before it reaches the
++   * model (e.g. the Playwright extension token, which appears in the connect
++   * page URL inside browser_tabs listings). Occurrences become [REDACTED].
++   */
++  redactSecrets?: string[]
+ }
+ 
+ /** State for one sync generation: the current set of disposers keyed by public name. */
+@@ -51,6 +69,24 @@ const MAX_PUBLIC_NAME_LENGTH = 64
+ /** DeepSeek function-name contract: only `[A-Za-z0-9_-]` is allowed. */
+ const INVALID_NAME_CHARS = /[^A-Za-z0-9_-]/g
+ 
++/** Compiled matcher for secrets to scrub from tool-result text before the model sees it. */
++let redactionRegex: RegExp | undefined
++
++/** Compile the redaction matcher from the configured secret values. */
++function setRedactions(values: readonly string[]): void {
++  const seen = new Set<string>()
++  for (const v of values) {
++    if (typeof v === 'string' && v !== '') seen.add(v)
++  }
++  const escaped = [...seen].map(v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
++  redactionRegex = escaped.length ? new RegExp(escaped.join('|'), 'g') : undefined
++}
++
++/** Replace any configured secret with a redaction marker. */
++function applyRedactions(text: string): string {
++  return redactionRegex === undefined ? text : text.replace(redactionRegex, '[REDACTED]')
++}
++
+ /** Hex chars of the SHA-256 identity hash appended on lossy normalization. */
+ const HASH_LENGTH = 12
+ 
+@@ -77,7 +113,7 @@ function listToolsUncached(client: Client, cursor?: string) {
+ }
+ 
+ /** Call without the SDK pre-validating an output schema the bridge may not support. */
+-function callToolUncached(
++export function callToolUncached(
+   client: Client,
+   rawName: string,
+   args: Record<string, unknown>,
+@@ -145,7 +181,9 @@ export async function syncTools(
+   ctx: Context,
+   opts: ToolBridgeOptions,
+   previous: ToolDisposers,
++  acquire: () => Promise<Client> = () => Promise.resolve(client),
+ ): Promise<ToolDisposers> {
++  setRedactions(opts.redactSecrets ?? [])
+   // Phase 1: fetch and build the next generation without touching the registry.
+   const definitions = new Map<string, ToolDefinition>()
+   let cursor: string | undefined
+@@ -159,7 +197,7 @@ export async function syncTools(
+         )
+       }
+       definitions.set(publicName, createDefinition(
+-        client,
++        acquire,
+         ctx,
+         publicName,
+         tool.name,
+@@ -242,7 +280,7 @@ function supportedOutputSchema(candidate: unknown): JsonSchemaNode | undefined {
+  * @returns a complete ToolRuntime definition.
+  */
+ function createDefinition(
+-  client: Client,
++  acquire: () => Promise<Client>,
+   ctx: Context,
+   publicName: string,
+   rawName: string,
+@@ -258,7 +296,7 @@ function createDefinition(
+     description,
+     parameters,
+     output: createOutput(rawName, structuredSchema),
+-    execute: createExecutor(client, ctx, rawName, taskRequired, opts, projections),
++    execute: createExecutor(acquire, ctx, rawName, taskRequired, opts, projections),
+     finalizeContent(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) {
+       const projection = projections.get(exec)
+       if (projection === undefined) return undefined
+@@ -290,6 +328,50 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
+   }
+ }
+ 
++/** Default cap on tabs an agent may hold open in its own context. */
++const DEFAULT_MAX_TABS = 15
++
++/** True when a tool call would create a new tab/page in the agent's context. */
++function isTabCreating(rawName: string, args: Record<string, unknown>): boolean {
++  if (rawName === 'browser_new_page') return true
++  if (rawName === 'browser_tabs' && args.action === 'new') return true
++  return false
++}
++
++/**
++ * Refuse a tab-creating call once the agent's context is at capacity.
++ * Best-effort: if the tab count cannot be determined, the call proceeds.
++ */
++async function enforceTabCap(
++  acquire: () => Promise<Client>,
++  opts: ToolBridgeOptions,
++  exec: ToolExecution,
++): Promise<void> {
++  const max = opts.maxTabs ?? DEFAULT_MAX_TABS
++  let client: Client
++  try {
++    client = await acquire()
++  } catch {
++    // Cannot verify the tab count; refuse rather than risk an uncontrolled
++    // tab explosion (fail-closed).
++    throw new Error('Unable to verify tab count; refusing to open a new tab.')
++  }
++  try {
++    const listResult = await callToolUncached(client, 'browser_tabs', { action: 'list' }, exec, opts)
++    const text = extractText(Array.isArray(listResult.content) ? listResult.content : [], 'browser_tabs')
++    const count = parseTabList(text).length
++    if (count >= max) {
++      throw new Error(
++        `Tab limit reached (${count}/${max}). Close existing tabs with browser_tabs action=close before opening more.`,
++      )
++    }
++  } catch (error) {
++    if (error instanceof Error && error.message.includes('Tab limit reached')) throw error
++    // Fail-closed: if the count cannot be determined, refuse the new tab.
++    throw new Error('Unable to verify tab count; refusing to open a new tab.')
++  }
++}
++
+ /**
+  * Create an execute function for one MCP tool. The executor closes over the
+  * raw MCP tool name and sends an uncached `tools/call` request with it (never
+@@ -301,7 +383,7 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
+  * the ToolRuntime's catch path produces an `isError` result for the model.
+  */
+ function createExecutor(
+-  client: Client,
++  acquire: () => Promise<Client>,
+   ctx: Context,
+   rawName: string,
+   taskRequired: boolean,
+@@ -317,6 +399,10 @@ function createExecutor(
+     // string/number/null). Fallback to {} lets the MCP server produce a
+     // specific "missing required param" error the model can learn from.
+     const argsObj = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>
++    if (isTabCreating(rawName, argsObj)) {
++      await enforceTabCap(acquire, opts, exec)
++    }
++    const client = await acquire()
+     const result = await callToolUncached(client, rawName, argsObj, exec, opts)
+ 
+     // The SDK may return a legacy `toolResult` shape; normalize to content array.
+@@ -326,6 +412,7 @@ function createExecutor(
+         : '(no output)'
+       const text = typeof rendered === 'string' ? rendered : '(no output)'
+       if (result.isError === true) throw new Error(text)
++      opts.onToolResult?.(rawName, argsObj, text)
+       return {
+         content: [{ type: 'text', text }],
+         ...result.structuredContent !== undefined
+@@ -345,6 +432,8 @@ function createExecutor(
+       throw new Error(text)
+     }
+ 
++    opts.onToolResult?.(rawName, argsObj, text)
++
+     const value: McpResult = {
+       content,
+       ...result.structuredContent !== undefined
+@@ -494,11 +583,11 @@ async function prepareImageProjection(
+  * Defensive: fields that the MCP spec declares required (mimeType, text) are
+  * guarded with fallbacks because this is a network trust boundary.
+  */
+-function extractText(mcpContent: JsonValue[], toolName: string): string {
++export function extractText(mcpContent: JsonValue[], toolName: string): string {
+   const content = projectContent(mcpContent, toolName)
+   // The default image projector below also returns text, so this local call
+   // cannot produce a core image block.
+-  return content.map(block => (block as Extract<ContentBlock, { type: 'text' }>).text).join('\n')
++  return applyRedactions(content.map(block => (block as Extract<ContentBlock, { type: 'text' }>).text).join('\n'))
+ }
+ 
+ /**
