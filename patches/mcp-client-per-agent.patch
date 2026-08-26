@@ -1,6 +1,231 @@
+diff --git a/packages/mcp/mcp-client/src/chromeManager.ts b/packages/mcp/mcp-client/src/chromeManager.ts
+new file mode 100644
+index 0000000000..9a478b60c0
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/chromeManager.ts
+@@ -0,0 +1,219 @@
++/**
++ * Dedicated agent-browser Chrome manager for shared-session mode.
++ *
++ * Shared mode (`browserMode: 'shared'`) does not touch the user's main Chrome.
++ * Instead it maintains a dedicated Chrome instance launched with its own
++ * profile and a `--remote-debugging-port`, which stock `@playwright/mcp` then
++ * attaches to via `--cdp-endpoint`. Because that instance owns its own profile,
++ * agents operate in its default context and inherit whatever sessions have been
++ * seeded into it (see cookie seeding).
++ *
++ * This module owns the lifecycle of that dedicated instance:
++ *
++ * - `buildLaunchArgs` — assemble launch flags, including anti-detection flags
++ *   (user-agent, forced timezone, disabling the automation-controlled blink
++ *   feature) learned from stealth-browser automation practice.
++ * - `healthCheck` / `ensureChromeRunning` — probe `/json/version` and relaunch
++ *   when the instance is down.
++ * - `IdleReaper` — close an idle instance after a quiet period so a forgotten
++ *   dedicated browser does not linger (mirrors the idle-reaper pattern from
++ *   stealth-browser-mcp).
++ *
++ * Pure helpers are separated from IO so they are unit-testable without a real
++ * Chrome.
++ *
++ * @module
++ */
++
++import { spawn, type ChildProcess } from 'node:child_process'
++
++/** Options describing the dedicated agent-browser Chrome instance. */
++export interface DedicatedChromeOptions {
++  /** CDP port the instance listens on (e.g. 9222). */
++  port: number
++  /** Absolute path to the dedicated profile directory (`--user-data-dir`). */
++  userDataDir: string
++  /** Path to the Chrome/Chromium/Edge executable; auto-discovered when omitted. */
++  executablePath?: string
++  /** Run headless (`--headless=new`). Defaults to false (visible window). */
++  headless?: boolean
++  /** Override the user agent reported by the browser (anti-detection). */
++  userAgent?: string
++  /** Force the browser timezone via `--force-time-zone` (anti-detection). */
++  timezoneId?: string
++  /** Disable the automation-controlled Blink feature (anti-detection). */
++  disableAutomationControlled?: boolean
++  /** Extra raw launch arguments appended verbatim. */
++  extraArgs?: string[]
++}
++
++/** Outcome of probing a CDP endpoint. */
++export interface ChromeHealth {
++  ok: boolean
++  version?: string
++  error?: string
++}
++
++/**
++ * Assemble the launch argument vector for the dedicated Chrome instance.
++ *
++ * Pure function of the options so it can be asserted in unit tests without
++ * spawning a process.
++ */
++export function buildLaunchArgs(opts: DedicatedChromeOptions): string[] {
++  const args: string[] = [
++    `--remote-debugging-port=${opts.port}`,
++    `--user-data-dir=${opts.userDataDir}`,
++    '--profile-directory=Default',
++    '--no-first-run',
++    '--no-default-browser-check',
++    '--no-service-autorun',
++    'about:blank',
++  ]
++  if (opts.headless) args.push('--headless=new')
++  if (opts.userAgent) args.push(`--user-agent=${opts.userAgent}`)
++  if (opts.timezoneId) args.push(`--force-time-zone=${opts.timezoneId}`)
++  if (opts.disableAutomationControlled !== false) {
++    args.push('--disable-blink-features=AutomationControlled')
++  }
++  if (opts.extraArgs) args.push(...opts.extraArgs)
++  return args
++}
++
++/** Probe a CDP endpoint's `/json/version`. Resolves without throwing. */
++export async function healthCheck(port: number, timeoutMs = 3000): Promise<ChromeHealth> {
++  const controller = new AbortController()
++  const timer = setTimeout(() => controller.abort(), timeoutMs)
++  try {
++    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: controller.signal })
++    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` }
++    const body = (await res.json()) as { Browser?: string }
++    const version = body.Browser
++    return version === undefined ? { ok: true } : { ok: true, version }
++  } catch (error) {
++    return { ok: false, error: error instanceof Error ? error.message : String(error) }
++  } finally {
++    clearTimeout(timer)
++  }
++}
++
++/**
++ * Ensure a dedicated Chrome instance is running on `port`.
++ *
++ * If a healthy instance already answers on the port it is reused; otherwise a
++ * new one is spawned with `buildLaunchArgs`. Returns the health of the running
++ * instance after launch.
++ */
++export async function ensureChromeRunning(
++  opts: DedicatedChromeOptions,
++): Promise<{ health: ChromeHealth; spawned: boolean }> {
++  const existing = await healthCheck(opts.port)
++  if (existing.ok) return { health: existing, spawned: false }
++
++  const executable =
++    opts.executablePath ??
++    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
++  const child = spawn(executable, buildLaunchArgs(opts), {
++    detached: true,
++    stdio: 'ignore',
++    windowsHide: true,
++  })
++  child.unref()
++
++  // Poll until the CDP endpoint answers or we give up.
++  const deadline = Date.now() + 15_000
++  for (;;) {
++    const health = await healthCheck(opts.port)
++    if (health.ok) return { health, spawned: true }
++    if (Date.now() > deadline) return { health, spawned: true }
++    await new Promise(resolve => setTimeout(resolve, 500))
++  }
++}
++
++/** Injectable clock/timer seams so the reaper is unit-testable without real timers. */
++export interface TimerLike {
++  now(): number
++  setTimeout(fn: () => void, ms: number): unknown
++  clearTimeout(id: unknown): void
++}
++
++/** Real implementations backed by the global clock and timers. */
++export const realTimers: TimerLike = {
++  now: () => Date.now(),
++  setTimeout: (fn, ms) => setTimeout(fn, ms),
++  clearTimeout: id => clearTimeout(id as ReturnType<typeof setTimeout>),
++}
++
++/** Options for {@link IdleReaper}. */
++export interface IdleReaperOptions {
++  /** Quiet period in ms after which an idle instance is reaped. */
++  idleTimeoutMs: number
++  /** Interval in ms between idle checks. */
++  intervalMs: number
++  /** Called when the instance has been idle past `idleTimeoutMs`. */
++  reap: () => void | Promise<void>
++  /** Clock/timer seam; defaults to real timers. */
++  timers?: TimerLike
++}
++
++/**
++ * Close an idle browser instance after a quiet period.
++ *
++ * Mirrors the idle-reaper pattern from stealth-browser-mcp: while running, it
++ * periodically compares elapsed time since the last `touch()` against the idle
++ * timeout and invokes `reap()` once the threshold is crossed. Calling `touch()`
++ * on activity postpones reaping.
++ */
++export class IdleReaper {
++  private lastActivity: number
++  private scheduled: unknown | undefined
++  private stopped = false
++
++  constructor(private readonly opts: IdleReaperOptions) {
++    this.lastActivity = this.timers.now()
++  }
++
++  private get timers(): TimerLike {
++    return this.opts.timers ?? realTimers
++  }
++
++  /** Record activity; postpones reaping. */
++  touch(): void {
++    this.lastActivity = this.timers.now()
++  }
++
++  /** Begin periodic idle checks. Idempotent. */
++  start(): void {
++    if (this.scheduled !== undefined || this.stopped) return
++    this.schedule()
++  }
++
++  /** Stop periodic idle checks and cancel any pending reap scheduling. */
++  stop(): void {
++    this.stopped = true
++    if (this.scheduled !== undefined) {
++      this.timers.clearTimeout(this.scheduled)
++      this.scheduled = undefined
++    }
++  }
++
++  private schedule(): void {
++    if (this.stopped) return
++    this.scheduled = this.timers.setTimeout(() => void this.check(), this.opts.intervalMs)
++  }
++
++  private async check(): Promise<void> {
++    this.scheduled = undefined
++    if (this.stopped) return
++    const now = this.timers.now()
++    if (now - this.lastActivity >= this.opts.idleTimeoutMs) {
++      this.stopped = true
++      await this.opts.reap()
++      return
++    }
++    this.schedule()
++  }
++}
++
++/** Convenience alias for callers that only need to spawn a child process. */
++export type { ChildProcess }
 diff --git a/packages/mcp/mcp-client/src/chromeSweep.ts b/packages/mcp/mcp-client/src/chromeSweep.ts
 new file mode 100644
-index 000000000..4e76b4cbb
+index 0000000000..4e76b4cbbc
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/chromeSweep.ts
 @@ -0,0 +1,231 @@
@@ -236,7 +461,7 @@ index 000000000..4e76b4cbb
 +  return { closed, keptLive }
 +}
 diff --git a/packages/mcp/mcp-client/src/connection.ts b/packages/mcp/mcp-client/src/connection.ts
-index f452e3a81..cfd52432f 100644
+index f452e3a81d..cfd52432f0 100644
 --- a/packages/mcp/mcp-client/src/connection.ts
 +++ b/packages/mcp/mcp-client/src/connection.ts
 @@ -162,7 +162,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
@@ -248,9 +473,272 @@ index f452e3a81..cfd52432f 100644
      })
      // The chain tail must survive a failed sync; the enqueuing caller owns reporting.
      syncChain = run.catch(() => {})
+diff --git a/packages/mcp/mcp-client/src/cookieSeed.ts b/packages/mcp/mcp-client/src/cookieSeed.ts
+new file mode 100644
+index 0000000000..a833b9e8fc
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/cookieSeed.ts
+@@ -0,0 +1,257 @@
++/**
++ * Cookie seeding for shared-session mode.
++ *
++ * Shared mode runs agents in a dedicated Chrome instance that starts with an
++ * empty profile. To make agents arrive logged-in-as-the-user without touching
++ * the user's main Chrome or its Keychain-protected encryption key, this module
++ * transfers cookies from the user's main profile into the dedicated instance:
++ *
++ * 1. `extractCookiesFromProfile` — copies only the profile files needed for
++ *    cookies (`Local State`, `Default/Cookies`, `Default/Preferences`) into a
++ *    throwaway directory and launches a temporary Chrome on it with a CDP port.
++ *    Because CHROME decrypts its own cookies, we never need the Keychain key.
++ *    `Network.getAllCookies` then yields plaintext cookies.
++ * 2. `injectCookies` — pushes those cookies into the dedicated instance via
++ *    `Network.setCookies`.
++ *
++ * Raw CDP is spoken directly over WebSocket (Node's global WebSocket), so this
++ * module has no Playwright dependency.
++ *
++ * @module
++ */
++
++import { spawn } from 'node:child_process'
++import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { createServer } from 'node:net'
++
++/** A cookie in the shape accepted by CDP `Network.setCookies`. */
++export interface CookieRecord {
++  name: string
++  value: string
++  domain: string
++  path: string
++  expires: number
++  httpOnly: boolean
++  secure: boolean
++  sameSite?: 'Strict' | 'Lax' | 'None'
++}
++
++/** Shape of one record returned by CDP `Network.getAllCookies`. */
++interface GetAllCookieRecord {
++  name?: string
++  value?: string
++  domain?: string
++  path?: string
++  expires?: number
++  httpOnly?: boolean
++  secure?: boolean
++  sameSite?: string
++}
++
++/**
++ * Map `Network.getAllCookies` records into the `Network.setCookies` shape.
++ *
++ * Pure function so it is unit-testable without a browser. Unknown fields are
++ * dropped; `sameSite` is normalized to Strict/Lax/None.
++ */
++export function mapCookiesForSet(records: readonly GetAllCookieRecord[]): CookieRecord[] {
++  const out: CookieRecord[] = []
++  for (const r of records) {
++    if (typeof r.name !== 'string' || r.name === '') continue
++    if (typeof r.value !== 'string' || r.value === '') continue
++    if (typeof r.domain !== 'string' || r.domain === '') continue
++    if (typeof r.path !== 'string' || r.path === '') continue
++    let sameSite: CookieRecord['sameSite']
++    if (r.sameSite === 'Strict' || r.sameSite === 'Lax' || r.sameSite === 'None') {
++      sameSite = r.sameSite
++    } else if (r.sameSite === 'none') {
++      sameSite = 'None'
++    } else {
++      sameSite = undefined
++    }
++    const rec: CookieRecord = {
++      name: r.name,
++      value: r.value,
++      domain: r.domain,
++      path: r.path,
++      expires: typeof r.expires === 'number' ? r.expires : -1,
++      httpOnly: r.httpOnly === true,
++      secure: r.secure === true,
++    }
++    if (sameSite !== undefined) rec.sameSite = sameSite
++    out.push(rec)
++  }
++  return out
++}
++
++/** Minimal raw-CDP session over WebSocket. */
++interface CdpSession {
++  send(method: string, params?: Record<string, unknown>): Promise<unknown>
++  close(): void
++}
++
++/** Open a raw-CDP session against a page target of a browser on `port`. */
++async function openCdpSession(port: number): Promise<CdpSession> {
++  // The `Network` domain lives on page/target sessions, not the browser-level
++  // session advertised by /json/version. Resolve a page target's own
++  // webSocketDebuggerUrl from /json/list so Network.* commands work.
++  const listRes = await fetch(`http://127.0.0.1:${port}/json/list`)
++  if (!listRes.ok) throw new Error(`CDP /json/list returned HTTP ${listRes.status}`)
++  const targets = (await listRes.json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>
++  const page = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
++  if (!page?.webSocketDebuggerUrl) {
++    throw new Error('CDP endpoint did not expose a page target with a webSocketDebuggerUrl')
++  }
++
++  const ws = new WebSocket(page.webSocketDebuggerUrl)
++  await new Promise<void>((resolve, reject) => {
++    ws.addEventListener('open', () => resolve())
++    ws.addEventListener('error', () => reject(new Error('CDP WebSocket failed to open')))
++  })
++
++  let nextId = 0
++  const pending = new Map<number, (msg: { result?: unknown; error?: unknown }) => void>()
++  ws.addEventListener('message', (event) => {
++    const msg = JSON.parse(String(event.data)) as { id?: number; result?: unknown; error?: unknown }
++    if (typeof msg.id === 'number' && pending.has(msg.id)) {
++      pending.get(msg.id)!(msg)
++      pending.delete(msg.id)
++    }
++  })
++
++  return {
++    send(method, params = {}) {
++      return new Promise<unknown>((resolve) => {
++        const id = ++nextId
++        pending.set(id, (msg) => resolve(msg.error ?? msg.result))
++        ws.send(JSON.stringify({ id, method, params }))
++      })
++    },
++    close() {
++      ws.close()
++    },
++  }
++}
++
++/** Read every cookie from a browser on `port` via raw CDP. */
++export async function cdpGetAllCookies(port: number): Promise<GetAllCookieRecord[]> {
++  const session = await openCdpSession(port)
++  try {
++    await session.send('Network.enable')
++    const result = (await session.send('Network.getAllCookies')) as { cookies?: GetAllCookieRecord[] }
++    return result.cookies ?? []
++  } finally {
++    session.close()
++  }
++}
++
++/** Push cookies into a browser on `port` via raw CDP `Network.setCookies`. */
++export async function cdpSetCookies(port: number, cookies: readonly CookieRecord[]): Promise<number> {
++  const session = await openCdpSession(port)
++  try {
++    await session.send('Network.enable')
++    let ok = 0
++    for (let i = 0; i < cookies.length; i += 480) {
++      const chunk = cookies.slice(i, i + 482)
++      await session.send('Network.setCookies', { cookies: chunk })
++      ok += chunk.length
++    }
++    return ok
++  } finally {
++    session.close()
++  }
++}
++
++/** Grab an ephemeral free TCP port by binding to :0 and releasing it. */
++function freePort(): Promise<number> {
++  return new Promise((resolve) => {
++    const server = createServer()
++    server.listen(0, '127.0.0.1', () => {
++      const addr = server.address()
++      const port = typeof addr === 'object' && addr !== null ? addr.port : 9800
++      server.close(() => resolve(port))
++    })
++  })
++}
++
++/** Poll until a CDP endpoint answers on `port`. */
++async function waitForCdp(port: number, timeoutMs = 72000): Promise<void> {
++  const deadline = Date.now() + timeoutMs
++  for (;;) {
++    try {
++      const res = await fetch(`http://127.0.0.1:${port}/json/version`)
++      if (res.ok) return
++    } catch {
++      /* not up yet */
++    }
++    if (Date.now() > deadline) throw new Error(`CDP endpoint on port ${port} did not come up in time`)
++    await new Promise(resolve => setTimeout(resolve, 312))
++  }
++}
++
++/** Options for {@link extractCookiesFromProfile}. */
++export interface ExtractOptions {
++  /** Path to the Chrome executable; auto-detected when omitted. */
++  executablePath?: string
++}
++
++/**
++ * Extract plaintext cookies from a Chrome profile directory.
++ *
++ * Copies only the files needed for cookies into a throwaway directory and runs
++ * a temporary Chrome on it with a CDP port; Chrome decrypts its own cookies so
++ * no Keychain access is required. Cleans up the temp profile and process.
++ */
++export async function extractCookiesFromProfile(
++  mainProfileDir: string,
++  opts: ExtractOptions = {},
++): Promise<CookieRecord[]> {
++  const tmpRoot = mkdtempSync(join(tmpdir(), 'dsh-cookie-extract-'))
++  const chromeDir = join(tmpRoot, 'chrome')
++  mkdirSync(join(chromeDir, 'Default'), { recursive: true })
++  copyFileSync(join(mainProfileDir, 'Local State'), join(chromeDir, 'Local State'))
++  copyFileSync(join(mainProfileDir, 'Default', 'Cookies'), join(chromeDir, 'Default', 'Cookies'))
++  copyFileSync(join(mainProfileDir, 'Default', 'Preferences'), join(chromeDir, 'Default', 'Preferences'))
++
++  const port = await freePort()
++  const executable =
++    opts.executablePath ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
++  const child = spawn(
++    executable,
++    [
++      `--remote-debugging-port=${port}`,
++      `--user-data-dir=${chromeDir}`,
++      '--profile-directory=Default',
++      '--no-first-run',
++      '--no-default-browser-check',
++      'about:blank',
++    ],
++    { stdio: 'ignore' },
++  )
++  try {
++    await waitForCdp(port)
++    // /json/version answers as soon as the browser process starts, but the
++    // profile's cookies load slightly later; give them a beat to settle.
++    await new Promise(resolve => setTimeout(resolve, 2420))
++    const records = await cdpGetAllCookies(port)
++    return mapCookiesForSet(records)
++  } finally {
++    child.kill()
++    rmSync(tmpRoot, { recursive: true, force: true })
++  }
++}
++
++/**
++ * Seed a dedicated agent-browser instance with cookies from the user's main
++ * profile. Returns how many cookies were pushed.
++ */
++export async function seedCookiesFromProfile(
++  dedicatedPort: number,
++  mainProfileDir: string,
++): Promise<{ extracted: number; injected: number }> {
++  const cookies = await extractCookiesFromProfile(mainProfileDir)
++  const injected = await cdpSetCookies(dedicatedPort, cookies)
++  return { extracted: cookies.length, injected }
++}
 diff --git a/packages/mcp/mcp-client/src/diag.ts b/packages/mcp/mcp-client/src/diag.ts
 new file mode 100644
-index 000000000..16eca96b6
+index 0000000000..16eca96b64
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/diag.ts
 @@ -0,0 +1,23 @@
@@ -278,19 +766,20 @@ index 000000000..16eca96b6
 +  }
 +}
 diff --git a/packages/mcp/mcp-client/src/index.ts b/packages/mcp/mcp-client/src/index.ts
-index 5a2a52f55..df0be6003 100644
+index 5a2a52f55d..7f8985a869 100644
 --- a/packages/mcp/mcp-client/src/index.ts
 +++ b/packages/mcp/mcp-client/src/index.ts
-@@ -17,6 +17,8 @@ import type { Context } from '@deepseek-ai/cordis'
+@@ -17,6 +17,9 @@ import type { Context } from '@deepseek-ai/cordis'
  import z from '@deepseek-ai/schemastery'
  import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
  import { RECONNECT_DEFAULTS, resolveReconnectPolicy, startConnection } from './connection.ts'
 +import { startLazyConnection } from './lazy.ts'
 +import { provisionPerAgent } from './provision.ts'
++import { bootstrapSharedChrome, launchStealthBridge, rewriteArgsForCdpEndpoint, type SharedChromeConfig } from './sharedMode.ts'
  import type { ReconnectConfig } from './connection.ts'
  // Side-effect type import: declaration-merges `ctx.tools` onto Context.
  import type {} from '@deepseek-ai/dsh-tools'
-@@ -70,6 +72,20 @@ export interface StdioConfig {
+@@ -70,6 +73,33 @@ export interface StdioConfig {
    failOnStartupError: boolean
    /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
    reconnect?: ReconnectConfig
@@ -308,10 +797,23 @@ index 5a2a52f55..df0be6003 100644
 +  autoCloseTabsOnDispose?: boolean
 +  /** Global cap on simultaneously-live browser connections across all agents (effective default 3). */
 +  maxConcurrentBrowsers?: number
++  /**
++   * Browser session model. `isolated` (default) gives each agent its own
++   * private context with an empty cookie jar. `shared` reserves the Phase-2
++   * real-profile session; in Phase 1 it degrades to `isolated` with a warning.
++   */
++  browserMode?: 'isolated' | 'shared'
++  /**
++   * Dedicated agent-browser Chrome configuration, required for
++   * `browserMode: 'shared'`. When present, shared mode is real: a dedicated
++   * Chrome instance is ensured and seeded, and `@playwright/mcp` attaches to it
++   * via `--cdp-endpoint` instead of the extension.
++   */
++  sharedChrome?: SharedChromeConfig
  }
  
  /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
-@@ -92,6 +108,20 @@ export interface StreamableHttpConfig {
+@@ -92,11 +122,65 @@ export interface StreamableHttpConfig {
    failOnStartupError: boolean
    /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
    reconnect?: ReconnectConfig
@@ -329,10 +831,71 @@ index 5a2a52f55..df0be6003 100644
 +  autoCloseTabsOnDispose?: boolean
 +  /** Global cap on simultaneously-live browser connections across all agents (effective default 3). */
 +  maxConcurrentBrowsers?: number
++  /**
++   * Browser session model. `isolated` (default) gives each agent its own
++   * private context with an empty cookie jar. `shared` reserves the Phase-2
++   * real-profile session; in Phase 1 it degrades to `isolated` with a warning.
++   */
++  browserMode?: 'isolated' | 'shared'
++  /**
++   * Dedicated agent-browser Chrome configuration, required for
++   * `browserMode: 'shared'`. When present, shared mode is real: a dedicated
++   * Chrome instance is ensured and seeded, and `@playwright/mcp` attaches to it
++   * via `--cdp-endpoint` instead of the extension.
++   */
++  sharedChrome?: SharedChromeConfig
  }
  
  /** Configuration for one stdio or Streamable HTTP MCP server. */
-@@ -115,6 +145,11 @@ export const Config = z.union([
+ export type Config = StdioConfig | StreamableHttpConfig
+ 
++/** Browser session model selected by `browserMode`. */
++export type BrowserMode = 'isolated' | 'shared'
++
++/** Resolved browser mode plus whether it degraded from the requested value. */
++export interface ResolvedBrowserMode {
++  mode: BrowserMode
++  degraded: boolean
++}
++
++/**
++ * Resolve the requested `browserMode` into the concrete mode to run.
++ *
++ * `shared` is real only when a `sharedChrome` block is configured; otherwise it
++ * degrades to `isolated` with `degraded: true` so configs written ahead of the
++ * dedicated-Chrome setup keep working (the caller logs the warning).
++ */
++export function resolveBrowserMode(config: Config): ResolvedBrowserMode {
++  const mode = config.browserMode ?? 'isolated'
++  if (mode === 'shared') {
++    if (config.sharedChrome !== undefined) {
++      return { mode: 'shared', degraded: false }
++    }
++    return { mode: 'isolated', degraded: true }
++  }
++  return { mode, degraded: false }
++}
++
+ const Reconnect: z<ReconnectConfig> = z.object({
+   enabled: z.boolean().default(RECONNECT_DEFAULTS.enabled),
+   initialDelayMs: z.number().min(1).max(MAX_TIMER_DELAY_MS).default(RECONNECT_DEFAULTS.initialDelayMs),
+@@ -104,6 +188,15 @@ const Reconnect: z<ReconnectConfig> = z.object({
+   maxAttempts: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(RECONNECT_DEFAULTS.maxAttempts),
+ })
+ 
++const SharedChrome = z.object({
++  port: z.number().min(1).max(65535),
++  userDataDir: z.string(),
++  executablePath: z.string(),
++  userAgent: z.string(),
++  timezoneId: z.string(),
++  seedFromProfile: z.string(),
++})
++
+ export const Config = z.union([
+   z.object({
+     transport: z.const('stdio'),
+@@ -115,6 +208,13 @@ export const Config = z.union([
      toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
      failOnStartupError: z.boolean().default(false),
      reconnect: Reconnect,
@@ -341,10 +904,12 @@ index 5a2a52f55..df0be6003 100644
 +    perAgent: z.boolean().default(false),
 +    deferDiscovery: z.boolean().default(false),
 +    maxConcurrentBrowsers: z.number().min(1).max(64).default(3),
++    browserMode: z.union([z.const('isolated'), z.const('shared')]).default('isolated'),
++    sharedChrome: SharedChrome,
    }),
    z.object({
      transport: z.const('streamable-http'),
-@@ -124,6 +159,11 @@ export const Config = z.union([
+@@ -124,6 +224,13 @@ export const Config = z.union([
      toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
      failOnStartupError: z.boolean().default(false),
      reconnect: Reconnect,
@@ -353,40 +918,113 @@ index 5a2a52f55..df0be6003 100644
 +    perAgent: z.boolean().default(false),
 +    deferDiscovery: z.boolean().default(false),
 +    maxConcurrentBrowsers: z.number().min(1).max(64).default(3),
++    browserMode: z.union([z.const('isolated'), z.const('shared')]).default('isolated'),
++    sharedChrome: SharedChrome,
    }),
  ]) as unknown as z<Config>
  
-@@ -138,6 +178,13 @@ export const Config = z.union([
+@@ -138,10 +245,57 @@ export const Config = z.union([
   * @returns startup readiness after connection and initial tool discovery settle.
   */
  export async function apply(ctx: Context, config: Config): Promise<void> {
++  // Resolve the browser session model. `shared` without a `sharedChrome` block
++  // degrades to `isolated` with a warning; routing below is unchanged.
++  const browserMode = resolveBrowserMode(config)
++  if (browserMode.degraded) {
++    ctx.logger.warn(
++      `mcp-client(${config.serverName}): browserMode "shared" requires a "sharedChrome" block; falling back to "isolated".`,
++    )
++  }
++
++  // Shared mode: ensure the dedicated Chrome instance is running and seeded,
++  // then rewrite the spawn args to attach via --cdp-endpoint instead of the
++  // extension. Bootstrapped once here so per-agent connections share it.
++  let effectiveConfig = config
++  if (browserMode.mode === 'shared' && config.sharedChrome !== undefined) {
++    try {
++      // Tier 2: when a stealth backend is configured, boot the separate
++      // nodriver process and attach to the port it announces; otherwise boot
++      // the plain dedicated Chrome (optionally cookie-seeded).
++      let port: number
++      if (config.sharedChrome.stealth !== undefined) {
++        const stealth = await launchStealthBridge(config.sharedChrome.stealth)
++        port = stealth.port
++        ctx.effect(() => () => stealth.kill(), 'mcp-client.stealth')
++      } else {
++        port = (await bootstrapSharedChrome(config.sharedChrome)).port
++      }
++      if (config.transport === 'stdio') {
++        effectiveConfig = { ...config, args: rewriteArgsForCdpEndpoint(config.args, port) }
++      }
++      ctx.logger.info(
++        `mcp-client(${config.serverName}): shared mode active on dedicated Chrome port ${port}`,
++      )
++    } catch (error) {
++      ctx.logger.error(
++        `mcp-client(${config.serverName}): shared-mode bootstrap failed (${String(error)}); falling back to "isolated".`,
++      )
++      effectiveConfig = { ...config, browserMode: 'isolated' }
++    }
++  }
++
 +  // Per-agent mode: provision one connection per matching agent instead of one
 +  // shared connection. Branches before the shared reservation/connection path.
-+  if (config.perAgent === true) {
-+    provisionPerAgent(ctx, config)
++  if (effectiveConfig.perAgent === true) {
++    provisionPerAgent(ctx, effectiveConfig)
 +    return
 +  }
 +
    // Fail loud at load: reconnect misconfiguration (including programmatic
    // construction that bypassed Schemastery) rejects THIS instance before any
    // effect registers.
-@@ -163,7 +210,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+-  const reconnect = resolveReconnectPolicy(config.reconnect, `mcp-client(${config.serverName}): reconnect`)
++  const reconnect = resolveReconnectPolicy(effectiveConfig.reconnect, `mcp-client(${effectiveConfig.serverName}): reconnect`)
+ 
+   // Reserve the namespace next: a duplicate `serverName` fails THIS instance
+   // at load with an actionable error and leaves the earlier instance intact.
+@@ -151,19 +305,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+       names = new Set()
+       activeServerNames.set(ctx.root, names)
+     }
+-    if (names.has(config.serverName)) {
++    if (names.has(effectiveConfig.serverName)) {
+       throw new Error(
+-        `mcp-client: serverName "${config.serverName}" is already in use by another mcp-client instance — pick a unique serverName in cordis.yml`,
++        `mcp-client: serverName "${effectiveConfig.serverName}" is already in use by another mcp-client instance — pick a unique serverName in cordis.yml`,
+       )
+     }
+-    names.add(config.serverName)
+-    return () => void names.delete(config.serverName)
++    names.add(effectiveConfig.serverName)
++    return () => void names.delete(effectiveConfig.serverName)
+   }, 'mcp-client.serverName')
+ 
    // The supervisor owns the client/transport generations, the reconnect
    // loop, and the live tool registrations; disposal stops reconnection,
    // quiesces in-flight work, and unregisters the current generation.
 -  const connection = startConnection(ctx, config, reconnect)
-+  const connection = config.lazy === true
-+    ? startLazyConnection(ctx, config)
-+    : startConnection(ctx, config, reconnect)
++  const connection = effectiveConfig.lazy === true
++    ? startLazyConnection(ctx, effectiveConfig)
++    : startConnection(ctx, effectiveConfig, reconnect)
  
    ctx.effect(() => {
      return () => connection.dispose()
+@@ -175,7 +331,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+   // fiber (Cordis rolls it back); otherwise the error is logged and the
+   // supervisor enters its reconnect loop.
+   const outcome = await connection.ready
+-  if (outcome.error !== undefined && config.failOnStartupError) {
+-    throw new Error(`mcp-client(${config.serverName}): initial connection or tool synchronization failed`, { cause: outcome.error })
++  if (outcome.error !== undefined && effectiveConfig.failOnStartupError) {
++    throw new Error(`mcp-client(${effectiveConfig.serverName}): initial connection or tool synchronization failed`, { cause: outcome.error })
+   }
+ }
 diff --git a/packages/mcp/mcp-client/src/lazy.ts b/packages/mcp/mcp-client/src/lazy.ts
 new file mode 100644
-index 000000000..efce9cb1e
+index 0000000000..e8ebbc6367
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/lazy.ts
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,529 @@
 +/**
 + * Lazy MCP connection controller.
 + *
@@ -410,7 +1048,8 @@ index 000000000..efce9cb1e
 +import { createTransport } from './transport.ts'
 +import { syncTools, callToolUncached, extractText } from './tools.ts'
 +import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
-+import { TabTracker, parseTabList } from './tabTracker.ts'
++import { TabTracker, parseTabList, tabFingerprint } from './tabTracker.ts'
++import { shouldUseOwnershipCleanup } from './sharedMode.ts'
 +import type { Config } from './index.ts'
 +import { diag } from './diag.ts'
 +import { sweepStaleConnectPages } from './chromeSweep.ts'
@@ -840,11 +1479,64 @@ index 000000000..efce9cb1e
 +    }
 +  }
 +
++  /**
++   * Best-effort close of ONLY the tabs this agent explicitly opened.
++   *
++   * Used in shared mode, where every agent drives the SAME dedicated Chrome
++   * context. Closing all tabs there would destroy other agents' and the user's
++   * tabs, so cleanup is scoped to the ownership ledger: the `TabTracker`
++   * attributes a tab to this agent when it appears right after its own
++   * `browser_tabs` `action: "new"` call, and only those fingerprints are
++   * closed here. Serialized under the same cleanup lock as close-all.
++   */
++  async function closeOwnedTabs(): Promise<void> {
++    if (!everConnected) {
++      diag(`${label}: CLOSEOWNED skipped (never connected)`)
++      return
++    }
++    if (tracker.isEmpty()) {
++      diag(`${label}: CLOSEOWNED skipped (nothing owned)`)
++      return
++    }
++    await withCleanupLock(async () => {
++      let client: Client
++      try {
++        client = await withTimeout(acquire(), TAB_CLEANUP_TIMEOUT_MS)
++      } catch (error) {
++        diag(`${label}: CLOSEOWNED could not acquire client: ${String(error)}`)
++        return
++      }
++      const stubExec = { signal: undefined } as unknown as Parameters<typeof callToolUncached>[3]
++      try {
++        const listResult = await callToolUncached(client, 'browser_tabs', { action: 'list' }, stubExec, opts)
++        const listText = extractText(Array.isArray(listResult.content) ? listResult.content : [], 'browser_tabs')
++        const tabs = parseTabList(listText)
++        const ownedIndices = tabs
++          .filter(tab => tracker.isOwned(tabFingerprint(tab)))
++          .map(tab => tab.index)
++          .sort((a, b) => b - a)
++        diag(`${label}: CLOSEOWNED closing ${ownedIndices.length} owned tab(s): [${ownedIndices.join(',')}]`)
++        for (const index of ownedIndices) {
++          await callToolUncached(client, 'browser_tabs', { action: 'close', index }, stubExec, opts)
++        }
++        diag(`${label}: CLOSEOWNED done`)
++      } catch (error) {
++        diag(`${label}: CLOSEOWNED failed: ${String(error)}`)
++      }
++    })
++  }
++
 +  return {
 +    ready: readyPromise,
 +    async dispose(): Promise<void> {
 +      diag(`${label}: DISPOSE begin (everConnected=${everConnected})`)
-+      await closeAllTabs()
++      // Shared mode shares one dedicated Chrome context with every agent, so
++      // cleanup must close only this agent's owned tabs — never all tabs.
++      if (shouldUseOwnershipCleanup(config.browserMode)) {
++        await closeOwnedTabs()
++      } else {
++        await closeAllTabs()
++      }
 +      disposed = true
 +      clearIdle()
 +      await teardownLive()
@@ -864,7 +1556,7 @@ index 000000000..efce9cb1e
 +}
 diff --git a/packages/mcp/mcp-client/src/provision.ts b/packages/mcp/mcp-client/src/provision.ts
 new file mode 100644
-index 000000000..a238093e9
+index 0000000000..a238093e90
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/provision.ts
 @@ -0,0 +1,101 @@
@@ -969,9 +1661,196 @@ index 000000000..a238093e9
 +    }
 +  }, 'mcp-client.provision')
 +}
+diff --git a/packages/mcp/mcp-client/src/sharedMode.ts b/packages/mcp/mcp-client/src/sharedMode.ts
+new file mode 100644
+index 0000000000..3b1d2b388f
+--- /dev/null
++++ b/packages/mcp/mcp-client/src/sharedMode.ts
+@@ -0,0 +1,181 @@
++/**
++ * Shared-session mode machinery.
++ *
++ * When `browserMode: 'shared'` is configured with a `sharedChrome` block,
++ * agents do not drive the user's main Chrome through the extension. Instead a
++ * dedicated Chrome instance (own profile, `--remote-debugging-port`) is ensured
++ * to be running and seeded with the user's cookies, and `@playwright/mcp` is
++ * pointed at it via `--cdp-endpoint`. Because that instance owns its own
++ * profile, agents operate in its default context and inherit whatever sessions
++ * were seeded into it — without touching the user's main Chrome.
++ *
++ * This module owns the pure arg-rewriting and the bootstrap orchestration;
++ * lifecycle wiring lives in `index.ts`.
++ *
++ * @module
++ */
++
++import { spawn } from 'node:child_process'
++import { ensureChromeRunning } from './chromeManager.ts'
++import { seedCookiesFromProfile } from './cookieSeed.ts'
++
++/** Configuration for the dedicated agent-browser Chrome instance. */
++export interface SharedChromeConfig {
++  /** CDP port the dedicated instance listens on (e.g. 5222). */
++  port: number
++  /** Absolute path to the dedicated profile directory (`--user-data-dir`). */
++  userDataDir: string
++  /** Path to the Chrome executable; auto-detected when omitted. */
++  executablePath?: string
++  /** Override the user agent (anti-detection). */
++  userAgent?: string
++  /** Force the browser timezone (anti-detection). */
++  timezoneId?: string
++  /**
++   * Path to a Chrome profile directory whose cookies are seeded into the
++   * dedicated instance (typically the user's main profile). Omit to skip
++   * seeding.
++   */
++  seedFromProfile?: string
++  /**
++   * When set, boot the Tier-2 stealth backend (a separate nodriver process)
++   * instead of a plain dedicated Chrome. See {@link StealthConfig}.
++   */
++  stealth?: StealthConfig
++}
++
++/**
++ * Configuration for the Tier-2 stealth backend.
++ *
++ * The backend is a SEPARATE process (see `stealth-backend/stealth_bridge.py`);
++ * this MIT codebase only spawns it and reads the CDP port it announces. Keeping
++ * nodriver (AGPL) in its own process/virtualenv maintains the license boundary.
++ */
++export interface StealthConfig {
++  /** Executable that runs the bridge, e.g. `stealth-backend/.venv/bin/python`. */
++  command: string
++  /** Absolute path to `stealth_bridge.py`. */
++  script: string
++  /** Requested CDP port; the bridge reports the actual bound port. */
++  port: number
++  /** Profile directory for the stealth Chrome. */
++  userDataDir: string
++  /** Override the user agent (anti-detection). */
++  userAgent?: string
++  /** Force the browser timezone (anti-detection). */
++  timezoneId?: string
++}
++
++/**
++ * Build the CLI args for `stealth_bridge.py` from a {@link StealthConfig}.
++ * Pure so it is unit-testable.
++ */
++export function buildStealthArgs(cfg: StealthConfig): string[] {
++  const args = [cfg.script, '--port', String(cfg.port), '--user-data-dir', cfg.userDataDir]
++  if (cfg.userAgent) args.push('--user-agent', cfg.userAgent)
++  if (cfg.timezoneId) args.push('--timezone', cfg.timezoneId)
++  return args
++}
++
++/**
++ * Launch the stealth backend as a separate process and wait for it to announce
++ * its CDP port.
++ *
++ * Resolves with the actual bound port and a `kill()` handle to terminate the
++ * bridge (and its Chrome) when the owning plugin is disposed.
++ */
++export async function launchStealthBridge(
++  cfg: StealthConfig,
++): Promise<{ port: number; kill: () => void }> {
++  const child = spawn(cfg.command, buildStealthArgs(cfg), {
++    stdio: ['ignore', 'pipe', 'inherit'],
++  })
++  const port = await new Promise<number>((resolve, reject) => {
++    let buffer = ''
++    const timer = setTimeout(() => {
++      child.kill()
++      reject(new Error(`stealth bridge did not announce READY within 78000ms`))
++    }, 79000)
++    child.stdout?.on('data', (chunk: Buffer) => {
++      buffer += chunk.toString()
++      const match = buffer.match(/READY port=(\d+)/)
++      if (match) {
++        clearTimeout(timer)
++        resolve(Number(match[1]))
++      }
++    })
++    child.on('error', (error) => {
++      clearTimeout(timer)
++      reject(error)
++    })
++    child.on('exit', (code) => {
++      clearTimeout(timer)
++      reject(new Error(`stealth bridge exited with code ${String(code)} before READY`))
++    })
++  })
++  return {
++    port,
++    kill: () => {
++      try {
++        child.kill()
++      } catch {
++        // already gone
++      }
++    },
++  }
++}
++
++/**
++ * Decide which tab-cleanup strategy an agent connection should use.
++ *
++ * In shared mode every agent drives the SAME dedicated Chrome context, so
++ * disposing an agent must close only the tabs it opened (ownership ledger),
++ * never all tabs. Isolated mode keeps the existing close-all behaviour.
++ */
++export function shouldUseOwnershipCleanup(
++  browserMode: 'isolated' | 'shared' | undefined,
++): boolean {
++  return browserMode === 'shared'
++}
++
++/**
++ * Rewrite `@playwright/mcp` launch args to attach to a CDP endpoint instead of
++ * the extension.
++ *
++ * Pure function of the args so it is unit-testable. Strips any `--extension` /
++ * `-e` flag and any prior `--cdp-endpoint`, then appends
++ * `--cdp-endpoint=http://127.0.0.1:<port>`.
++ */
++export function rewriteArgsForCdpEndpoint(args: readonly string[], port: number): string[] {
++  const out = args.filter(
++    a => !/^--extension$/.test(a) && !/^-e$/.test(a) && !a.startsWith('--cdp-endpoint'),
++  )
++  out.push(`--cdp-endpoint=http://127.0.0.1:${port}`)
++  return out
++}
++
++/**
++ * Ensure the dedicated Chrome instance is running and seeded.
++ *
++ * Launches it if needed (with anti-detection flags), then seeds cookies from
++ * `seedFromProfile` when configured. Returns the CDP port to attach to.
++ */
++export async function bootstrapSharedChrome(
++  sc: SharedChromeConfig,
++): Promise<{ port: number }> {
++  const opts: {
++    port: number
++    userDataDir: string
++    executablePath?: string
++    userAgent?: string
++    timezoneId?: string
++  } = { port: sc.port, userDataDir: sc.userDataDir }
++  if (sc.executablePath !== undefined) opts.executablePath = sc.executablePath
++  if (sc.userAgent !== undefined) opts.userAgent = sc.userAgent
++  if (sc.timezoneId !== undefined) opts.timezoneId = sc.timezoneId
++  await ensureChromeRunning(opts)
++  if (sc.seedFromProfile) {
++    await seedCookiesFromProfile(sc.port, sc.seedFromProfile)
++  }
++  return { port: sc.port }
++}
 diff --git a/packages/mcp/mcp-client/src/tabTracker.ts b/packages/mcp/mcp-client/src/tabTracker.ts
 new file mode 100644
-index 000000000..b35ef3984
+index 0000000000..b35ef3984d
 --- /dev/null
 +++ b/packages/mcp/mcp-client/src/tabTracker.ts
 @@ -0,0 +1,105 @@
@@ -1081,18 +1960,29 @@ index 000000000..b35ef3984
 +  }
 +}
 diff --git a/packages/mcp/mcp-client/src/tools.ts b/packages/mcp/mcp-client/src/tools.ts
-index 8c4780f71..b19eccb32 100644
+index 8c4780f71d..67caeed819 100644
 --- a/packages/mcp/mcp-client/src/tools.ts
 +++ b/packages/mcp/mcp-client/src/tools.ts
-@@ -24,6 +24,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
- import type { ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+@@ -13,16 +13,13 @@
+  */
+ 
+ import { createHash } from 'node:crypto'
+-import { isDeepStrictEqual } from 'node:util'
+ import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
+ import { ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js'
+ import { z } from 'zod'
+ import type { Context } from '@deepseek-ai/cordis'
+-import { isImageAdmissionError } from '@deepseek-ai/dsh-attachment'
+-import type { AttachmentStore, ImageAttachmentRef, ImageMediaType, SaveImageAttachment } from '@deepseek-ai/dsh-attachment'
+-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+-import type { ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
++import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
  import { assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
- import type { JsonSchemaNode, JsonValue } from '@deepseek-ai/dsh-tools'
 +import { parseTabList } from './tabTracker.ts'
+ import type { JsonSchemaNode, JsonValue } from '@deepseek-ai/dsh-tools'
  
  /** Resolved options relevant to tool bridging. */
- export interface ToolBridgeOptions {
-@@ -31,6 +32,23 @@ export interface ToolBridgeOptions {
+@@ -31,6 +28,23 @@ export interface ToolBridgeOptions {
    registrationFailure: 'contain' | 'throw'
    serverName: string
    toolCallTimeoutMs: number
@@ -1116,7 +2006,7 @@ index 8c4780f71..b19eccb32 100644
  }
  
  /** State for one sync generation: the current set of disposers keyed by public name. */
-@@ -51,6 +69,24 @@ const MAX_PUBLIC_NAME_LENGTH = 64
+@@ -51,23 +65,30 @@ const MAX_PUBLIC_NAME_LENGTH = 64
  /** DeepSeek function-name contract: only `[A-Za-z0-9_-]` is allowed. */
  const INVALID_NAME_CHARS = /[^A-Za-z0-9_-]/g
  
@@ -1141,7 +2031,24 @@ index 8c4780f71..b19eccb32 100644
  /** Hex chars of the SHA-256 identity hash appended on lossy normalization. */
  const HASH_LENGTH = 12
  
-@@ -77,7 +113,7 @@ function listToolsUncached(client: Client, cursor?: string) {
+ /** Raw result record: the bridge owns JSON-value validation after transport. */
+ const RawCallToolResultSchema = z.record(z.string(), z.unknown())
+ 
+-/** Raster formats supported by the durable attachment vocabulary. */
+-const IMAGE_MEDIA_TYPES: readonly ImageMediaType[] = [
+-  'image/png',
+-  'image/jpeg',
+-  'image/webp',
+-  'image/gif',
+-]
+-
+-/** Canonical RFC 4648 base64, excluding whitespace and URL-safe aliases. */
+-const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+-
+ /** List without mutating the SDK's per-page output-validator cache. */
+ function listToolsUncached(client: Client, cursor?: string) {
+   return client.request(
+@@ -77,7 +98,7 @@ function listToolsUncached(client: Client, cursor?: string) {
  }
  
  /** Call without the SDK pre-validating an output schema the bridge may not support. */
@@ -1150,7 +2057,17 @@ index 8c4780f71..b19eccb32 100644
    client: Client,
    rawName: string,
    args: Record<string, unknown>,
-@@ -145,7 +181,9 @@ export async function syncTools(
+@@ -137,6 +158,9 @@ export function publicToolName(serverName: string, rawName: string): string {
+  * @param opts - Bridge options: server namespace and per-call timeout.
+  * @param previous - Disposer map from the prior sync generation; disposed
+  *   during the swap phase (only after the fetch phase succeeded).
++ * @param acquire - Supplies the live client at call time; defaults to the
++ *   passed `client` (eager mode) and is overridden by lazy mode to reconnect
++ *   on demand.
+  * @returns A map of registered public tool names to their unregister
+  *   disposers — the exact set of live registrations owned by this server.
+  */
+@@ -145,7 +169,9 @@ export async function syncTools(
    ctx: Context,
    opts: ToolBridgeOptions,
    previous: ToolDisposers,
@@ -1160,34 +2077,110 @@ index 8c4780f71..b19eccb32 100644
    // Phase 1: fetch and build the next generation without touching the registry.
    const definitions = new Map<string, ToolDefinition>()
    let cursor: string | undefined
-@@ -159,7 +197,7 @@ export async function syncTools(
+@@ -158,17 +184,13 @@ export async function syncTools(
+           `mcp-client(${opts.serverName}): server listed tool "${tool.name}" more than once — invalid tool list`,
          )
        }
-       definitions.set(publicName, createDefinition(
+-      definitions.set(publicName, createDefinition(
 -        client,
-+        acquire,
-         ctx,
-         publicName,
-         tool.name,
-@@ -242,7 +280,7 @@ function supportedOutputSchema(candidate: unknown): JsonSchemaNode | undefined {
-  * @returns a complete ToolRuntime definition.
-  */
- function createDefinition(
+-        ctx,
+-        publicName,
+-        tool.name,
+-        tool.description ?? '',
+-        tool.inputSchema,
+-        supportedOutputSchema(tool.outputSchema),
+-        tool.execution?.taskSupport === 'required',
+-        opts,
+-      ))
++      definitions.set(publicName, {
++        name: publicName,
++        description: tool.description ?? '',
++        parameters: tool.inputSchema,
++        output: createOutput(tool.name, supportedOutputSchema(tool.outputSchema)),
++        execute: createExecutor(acquire, tool.name, tool.execution?.taskSupport === 'required', opts),
++      })
+     }
+     cursor = response.nextCursor
+   } while (cursor)
+@@ -202,19 +224,6 @@ interface McpContentBlock {
+   type: string
+   text?: string
+   mimeType?: string
+-  data?: string
+-  name?: string
+-  uri?: string
+-}
+-
+-/** Async rich projection staged for one exact ToolRuntime execution. */
+-interface PreparedProjection {
+-  /** Canonical MCP value returned by execute before registry materialization. */
+-  value: McpResult
+-  /** Synchronous output.render projection expected before finalization. */
+-  fallback: ContentBlock[]
+-  /** Image-enriched or explicit-refusal projection prepared during execute. */
+-  content: ContentBlock[]
+ }
+ 
+ /** Keep a supported advertised schema; unsupported MCP vocabulary falls back to JsonValue. */
+@@ -228,49 +237,6 @@ function supportedOutputSchema(candidate: unknown): JsonSchemaNode | undefined {
+   }
+ }
+ 
+-/**
+- * Build one generation-local tool definition and its execution-local rich projections.
+- * @param client - connected MCP client used for calls.
+- * @param ctx - plugin context carrying optional attachment and model services.
+- * @param publicName - registry-qualified public tool name.
+- * @param rawName - MCP wire tool name.
+- * @param description - model-facing tool description.
+- * @param parameters - MCP input schema.
+- * @param structuredSchema - supported structured-output schema, when advertised.
+- * @param taskRequired - whether this MCP tool requires unsupported task execution.
+- * @param opts - bridge timeout and namespace options.
+- * @returns a complete ToolRuntime definition.
+- */
+-function createDefinition(
 -  client: Client,
-+  acquire: () => Promise<Client>,
-   ctx: Context,
-   publicName: string,
-   rawName: string,
-@@ -258,7 +296,7 @@ function createDefinition(
-     description,
-     parameters,
-     output: createOutput(rawName, structuredSchema),
+-  ctx: Context,
+-  publicName: string,
+-  rawName: string,
+-  description: string,
+-  parameters: Record<string, unknown>,
+-  structuredSchema: JsonSchemaNode | undefined,
+-  taskRequired: boolean,
+-  opts: ToolBridgeOptions,
+-): ToolDefinition {
+-  const projections = new WeakMap<ToolExecution, PreparedProjection>()
+-  return {
+-    name: publicName,
+-    description,
+-    parameters,
+-    output: createOutput(rawName, structuredSchema),
 -    execute: createExecutor(client, ctx, rawName, taskRequired, opts, projections),
-+    execute: createExecutor(acquire, ctx, rawName, taskRequired, opts, projections),
-     finalizeContent(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) {
-       const projection = projections.get(exec)
-       if (projection === undefined) return undefined
-@@ -290,6 +328,50 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
+-    finalizeContent(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) {
+-      const projection = projections.get(exec)
+-      if (projection === undefined) return undefined
+-      projections.delete(exec)
+-      if (result.isError) return undefined
+-      if (!isDeepStrictEqual(result.value, projection.value)) return undefined
+-      if (!isDeepStrictEqual(result.content, projection.fallback)) return undefined
+-      return projection.content
+-    },
+-  }
+-}
+-
+ /** Build the canonical result schema and existing Native text projection. */
+ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefined): ToolDefinition['output'] {
+   return {
+@@ -283,13 +249,57 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
+       required: structuredSchema === undefined ? ['content'] : ['content', 'structuredContent'],
+       additionalProperties: false,
+     },
+-    render(_args: unknown, value: JsonValue) {
++    render(_args, value) {
+       const result = value as unknown as McpResult
+       return [{ type: 'text', text: extractText(result.content, rawName) }]
+     },
    }
  }
  
@@ -1238,16 +2231,21 @@ index 8c4780f71..b19eccb32 100644
  /**
   * Create an execute function for one MCP tool. The executor closes over the
   * raw MCP tool name and sends an uncached `tools/call` request with it (never
-@@ -301,7 +383,7 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
+@@ -301,12 +311,10 @@ function createOutput(rawName: string, structuredSchema: JsonSchemaNode | undefi
   * the ToolRuntime's catch path produces an `isError` result for the model.
   */
  function createExecutor(
 -  client: Client,
+-  ctx: Context,
 +  acquire: () => Promise<Client>,
-   ctx: Context,
    rawName: string,
    taskRequired: boolean,
-@@ -317,6 +399,10 @@ function createExecutor(
+   opts: ToolBridgeOptions,
+-  projections: WeakMap<ToolExecution, PreparedProjection>,
+ ): ToolDefinition['execute'] {
+   return async (args: unknown, exec: ToolExecution) => {
+     if (taskRequired) {
+@@ -317,6 +325,10 @@ function createExecutor(
      // string/number/null). Fallback to {} lets the MCP server produce a
      // specific "missing required param" error the model can learn from.
      const argsObj = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>
@@ -1258,7 +2256,7 @@ index 8c4780f71..b19eccb32 100644
      const result = await callToolUncached(client, rawName, argsObj, exec, opts)
  
      // The SDK may return a legacy `toolResult` shape; normalize to content array.
-@@ -326,6 +412,7 @@ function createExecutor(
+@@ -326,6 +338,7 @@ function createExecutor(
          : '(no output)'
        const text = typeof rendered === 'string' ? rendered : '(no output)'
        if (result.isError === true) throw new Error(text)
@@ -1266,26 +2264,230 @@ index 8c4780f71..b19eccb32 100644
        return {
          content: [{ type: 'text', text }],
          ...result.structuredContent !== undefined
-@@ -345,6 +432,8 @@ function createExecutor(
+@@ -345,144 +358,13 @@ function createExecutor(
        throw new Error(text)
      }
  
+-    const value: McpResult = {
 +    opts.onToolResult?.(rawName, argsObj, text)
-+
-     const value: McpResult = {
++    return {
        content,
        ...result.structuredContent !== undefined
-@@ -494,11 +583,11 @@ async function prepareImageProjection(
+         ? { structuredContent: result.structuredContent as JsonValue }
+         : {},
+     }
+-    if (containsImage(content)) {
+-      const fallback: ContentBlock[] = [{ type: 'text', text: extractText(content, rawName) }]
+-      const projected = await prepareImageProjection(ctx, exec, content, rawName)
+-      projections.set(exec, { value, fallback, content: projected })
+-    }
+-    return value
+-  }
+-}
+-
+-/** Whether an untrusted MCP content array contains a declared image block. */
+-function containsImage(content: JsonValue[]): boolean {
+-  return content.some(value => isRecord(value) && value.type === 'image')
+-}
+-
+-/** Narrow one JSON value to a string-keyed object. */
+-function isRecord(value: JsonValue): value is { [key: string]: JsonValue } {
+-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+-}
+-
+-/** Narrow a declared MIME string to the durable image vocabulary. */
+-function isImageMediaType(value: string): value is ImageMediaType {
+-  return IMAGE_MEDIA_TYPES.includes(value as ImageMediaType)
+-}
+-
+-/** Decode one untrusted MCP image block without accepting base64 aliases. */
+-function decodeImage(block: McpContentBlock): SaveImageAttachment {
+-  if (block.mimeType === undefined || !isImageMediaType(block.mimeType)) {
+-    throw new Error('the declared media type is not PNG, JPEG, WebP, or GIF')
+-  }
+-  if (block.data === undefined || !CANONICAL_BASE64.test(block.data)) {
+-    throw new Error('the image data is not canonical base64')
+-  }
+-  const data = Buffer.from(block.data, 'base64')
+-  if (data.toString('base64') !== block.data) {
+-    throw new Error('the image data is not canonical base64')
+-  }
+-  return { data, mediaType: block.mimeType }
+-}
+-
+-/**
+- * Resolve the active model route and durable store for an image-bearing result.
+- * @param ctx - plugin context with optional services.
+- * @param exec - exact tool execution whose agent supplies the latest route.
+- * @returns the attachment store after exact positive image-capability proof.
+- */
+-async function resolveImageAdmission(ctx: Context, exec: ToolExecution): Promise<AttachmentStore> {
+-  const attachments = ctx.get('attachments')
+-  if (attachments === undefined) throw new Error('no attachment store is mounted')
+-  const routed = exec.agent?.session.requestHeader()?.config
+-  const provider = routed?.provider ?? exec.agent?.options.provider
+-  const model = routed?.model ?? exec.agent?.options.model
+-  const llm = ctx.get('llm')
+-  if (provider === undefined || model === undefined || llm === undefined) {
+-    throw new Error('the current model route could not be resolved')
+-  }
+-  let info: Awaited<ReturnType<typeof llm.resolveModelInfo>>
+-  try {
+-    info = await llm.resolveModelInfo(provider, model, exec.signal)
+-  } catch {
+-    throw new Error('the current model route could not be verified')
+-  }
+-  if (info.inputModalities === undefined || !info.inputModalities.includes('image')) {
+-    throw new Error(`model "${model}" does not declare image input`)
+-  }
+-  if (exec.signal.aborted) throw new Error('the tool call was canceled before image storage')
+-  return attachments
+-}
+-
+-/** Stable diagnostic text for an image block that was not admitted. */
+-function imageDiagnostic(block: McpContentBlock, reason: string): string {
+-  const mediaType = block.mimeType ?? 'unknown media type'
+-  return `[image unavailable: ${mediaType}; ${reason}; raw image data remains available to programmatic callers]`
+-}
+-
+-/**
+- * Decode, preflight, and durably save one MCP result's ordered image batch.
+- * Any refusal projects every image as text while retaining the canonical raw
+- * value for programmatic callers.
+- */
+-async function prepareImageProjection(
+-  ctx: Context,
+-  exec: ToolExecution,
+-  content: JsonValue[],
+-  toolName: string,
+-): Promise<ContentBlock[]> {
+-  const decoded: SaveImageAttachment[] = []
+-  const validationErrors = new Map<number, string>()
+-  const imageIndexes: number[] = []
+-  for (const [index, value] of content.entries()) {
+-    if (!isRecord(value) || value.type !== 'image') continue
+-    imageIndexes.push(index)
+-    try {
+-      decoded.push(decodeImage(value as unknown as McpContentBlock))
+-    } catch (error: unknown) {
+-      // decodeImage owns every throw above and always produces Error.
+-      validationErrors.set(index, (error as Error).message)
+-    }
+-  }
+-  if (validationErrors.size > 0) {
+-    return projectContent(content, toolName, (block, index) => ({
+-      type: 'text',
+-      text: imageDiagnostic(
+-        block,
+-        validationErrors.get(index) ?? 'another image in the same result was invalid',
+-      ),
+-    }))
+-  }
+-
+-  let attachments: AttachmentStore
+-  try {
+-    attachments = await resolveImageAdmission(ctx, exec)
+-  } catch (error: unknown) {
+-    // resolveImageAdmission contains provider failures and throws Error only.
+-    const reason = (error as Error).message
+-    return projectContent(content, toolName, block => ({ type: 'text', text: imageDiagnostic(block, reason) }))
+-  }
+-
+-  try {
+-    const refs = await attachments.saveImages(decoded)
+-    const byIndex = new Map(imageIndexes.map((index, offset) => [index, refs[offset] as ImageAttachmentRef] as const))
+-    return projectContent(content, toolName, (_block, index) => ({
+-      type: 'image',
+-      attachment: byIndex.get(index) as ImageAttachmentRef,
+-    }))
+-  } catch (error: unknown) {
+-    const reason = isImageAdmissionError(error)
+-      ? `image admission rejected the result: ${error.message}`
+-      : 'durable image storage rejected the result'
+-    return projectContent(content, toolName, block => ({
+-      type: 'text',
+-      text: imageDiagnostic(block, reason),
+-    }))
+   }
+ }
+ 
+@@ -494,66 +376,33 @@ async function prepareImageProjection(
   * Defensive: fields that the MCP spec declares required (mimeType, text) are
   * guarded with fallbacks because this is a network trust boundary.
   */
 -function extractText(mcpContent: JsonValue[], toolName: string): string {
-+export function extractText(mcpContent: JsonValue[], toolName: string): string {
-   const content = projectContent(mcpContent, toolName)
-   // The default image projector below also returns text, so this local call
-   // cannot produce a core image block.
+-  const content = projectContent(mcpContent, toolName)
+-  // The default image projector below also returns text, so this local call
+-  // cannot produce a core image block.
 -  return content.map(block => (block as Extract<ContentBlock, { type: 'text' }>).text).join('\n')
-+  return applyRedactions(content.map(block => (block as Extract<ContentBlock, { type: 'text' }>).text).join('\n'))
- }
+-}
++export function extractText(mcpContent: JsonValue[], toolName: string): string {
++  const parts: string[] = []
  
- /**
+-/**
+- * Project ordered MCP blocks into the core content vocabulary.
+- * Text-like runs are newline-coalesced; admitted images split those runs at
+- * their original position.
+- */
+-function projectContent(
+-  mcpContent: JsonValue[],
+-  toolName: string,
+-  image: (block: McpContentBlock, index: number) => ContentBlock = block => ({
+-    type: 'text',
+-    text: imageDiagnostic(block, 'this result was not admitted to durable model context'),
+-  }),
+-): ContentBlock[] {
+-  const projected: ContentBlock[] = []
+-  const text: string[] = []
+-  const flushText = (): void => {
+-    if (text.length === 0) return
+-    projected.push({ type: 'text', text: text.splice(0).join('\n') })
+-  }
+-
+-  for (const [index, value] of mcpContent.entries()) {
+-    if (!isRecord(value)) {
+-      text.push('[unsupported MCP content block: expected an object]')
++  for (const value of mcpContent) {
++    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
++      parts.push('[unsupported content type: unknown]')
+       continue
+     }
+     const block = value as unknown as McpContentBlock
+     switch (block.type) {
+       case 'text':
+-        if (block.text !== undefined) text.push(block.text)
++        if (block.text !== undefined) parts.push(block.text)
+         break
+       case 'image':
+-        flushText()
+-        projected.push(image(block, index))
+-        break
+-      case 'resource_link':
+-        if (block.name === undefined || block.uri === undefined) {
+-          text.push('[resource link unavailable: the MCP block is missing its name or URI]')
+-        } else {
+-          text.push(`Resource link: ${block.name} (${block.uri})`)
+-        }
++        parts.push(`[image: ${block.mimeType ?? 'unknown'}, content discarded]`)
+         break
+       case 'audio':
+-        text.push(`[audio result unsupported: ${block.mimeType ?? 'unknown media type'}; raw audio data remains available to programmatic callers]`)
++        parts.push(`[audio: ${block.mimeType ?? 'unknown'}, content discarded]`)
+         break
+       case 'resource':
+-        text.push('[embedded resource unsupported; raw resource data remains available to programmatic callers]')
++      case 'resource_link':
++        parts.push('[resource: content discarded]')
+         break
+       default:
+-        text.push(`[unsupported MCP content type: ${block.type}]`)
++        parts.push(`[unsupported content type: ${block.type}]`)
+     }
+   }
+-  flushText()
+-  return projected.length > 0
+-    ? projected
+-    : [{ type: 'text', text: `(${toolName} returned no model-visible content)` }]
++
++  return applyRedactions(parts.join('\n') || `(${toolName} returned no text content)`)
+ }

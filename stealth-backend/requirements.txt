@@ -1,0 +1,6 @@
+# Stealth backend dependencies (Tier 2).
+#
+# IMPORTANT: nodriver is AGPL-3.0. It runs ONLY inside this separate virtualenv
+# and is spawned as an external process by the MIT codebase — it is never
+# imported or embedded by the MIT tree. See README.md for the license boundary.
+nodriver>=0.50,<0.60

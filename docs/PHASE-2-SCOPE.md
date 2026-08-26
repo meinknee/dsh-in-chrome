@@ -1,197 +1,214 @@
-# Phase 2 Scope — Shared-session browser server (`browserMode: shared`)
+# Phase 2 Scope — Shared-session browsing (`browserMode: shared`)
 
-Status: **Scoping (not yet implemented)**
+Status: **Revised after M1 spike + Claude-in-Chrome reverse-engineering**
 Owner: DSH-in-Chrome
 Depends on: Phase 1 (`browserMode` knob)
 
 ## 1. Objective
 
-Make `browserMode: shared` real: agents operate in the user's **actual Chrome
-profile** and are seamlessly logged in as the user, so they can act on the
-user's behalf (CRM, bookings, purchases) without re-authenticating.
+Make `browserMode: shared` real: agents operate in a browser context that is
+**logged in as the user**, so they can act on the user's behalf (CRM, bookings,
+purchases) without re-authenticating.
 
-The hard constraint discovered in testing: **stock `@playwright/mcp` in
-extension mode forcibly isolates every connection from the user's real profile
-— it cannot see the user's tabs, cannot read their cookies, and exposes no
-cookie/storage tools.** Therefore `shared` mode requires our own browser
-server that talks CDP directly and can attach to the user's default context.
+## 2. What M1 + reverse-engineering settled
 
-## 2. Goals
+### 2.1 The dead end (confirmed)
 
-- G1. Agents in `shared` mode inherit the user's live session (cookies +
-  localStorage) on target sites.
-- G2. Cleanup closes **only agent-opened tabs**, never the user's pre-existing
-  tabs.
-- G3. Core browsing toolset parity with `isolated` mode (navigate, click,
-  type, snapshot, tabs, evaluate, etc.).
+Stock `@playwright/mcp` in **extension mode** forcibly isolates every connection
+from the user's real profile: it cannot see the user's tabs, cannot read their
+cookies, and exposes no cookie/storage tools. Attaching to the user's *running*
+Chrome through the extension therefore cannot yield a shared session.
+
+Additionally, the user's running Chrome has **no `--remote-debugging-port`**, so
+there is no direct CDP endpoint to it either.
+
+### 2.2 The reference pattern (Claude-in-Chrome, reversed)
+
+We unpacked Anthropic's official **Claude extension v1.0.85** and analyzed its
+service worker / control modules:
+
+- It holds the **`debugger`** permission and drives real tabs via
+  `chrome.debugger.attach({tabId})` + `chrome.debugger.sendCommand`.
+- It opens pages with `chrome.tabs.create` and injects with `chrome.scripting`.
+- It creates **no isolated contexts**.
+
+Conclusion: Anthropic's model is *control the real context via CDP*, not
+isolate. Operating in the real context is precisely what makes sessions
+inherit for free.
+
+### 2.3 The winning combination (proven)
+
+Combine the user's dedicated-instance idea with that pattern:
+
+- Launch a **dedicated Chrome instance** with `--remote-debugging-port=9222`
+  and its **own profile** (the user's main Chrome is never touched).
+- Point **stock `@playwright/mcp --cdp-endpoint http://127.0.0.1:9222`** at it.
+
+Verified empirically: with `--cdp-endpoint`, `browser_tabs` lists the **real
+tabs of that instance's default context** (not an isolated context). Cookies
+and storage are shared within that context, so agents are logged in wherever
+that instance is logged in.
+
+**Result: no custom browser server is required.** Stock `@playwright/mcp`
+already speaks MCP and operates in the default context when pointed at a CDP
+endpoint. The remaining work is managing the dedicated Chrome and seeding its
+session.
+
+## 3. Goals
+
+- G1. Agents in `shared` mode arrive logged in on target sites.
+- G2. Cleanup closes **only agent-opened tabs**, never pre-existing tabs.
+- G3. Core browsing toolset parity with `isolated` mode (stock toolset already
+  satisfies this).
 - G4. Speaks MCP so mcp-client integrates unchanged.
 - G5. Honors the concurrency cap and lazy/defer-discovery semantics.
-- G6. Degrades safely when Chrome/extension is unreachable.
+- G6. Manages the dedicated Chrome lifecycle (start, health, restart, stop).
+- G7. Seeds the dedicated instance with the user's sessions (see §6).
 
-## 3. Non-goals
+## 4. Non-goals
 
 - NG1. No change to `isolated` mode (Phase 1 default stays as-is).
-- NG2. No multi-user tenancy; this is single-user (the operator's profile).
-- NG3. No headless/launched-browser variant in this phase (extension/CDP attach
-  only).
-- NG4. No perfect anti-bot evasion; sites that detect automation may still
-  challenge.
-
-## 4. Strategic approach: vendor + extend, do not reinvent
-
-Reimplementing a browser toolset from scratch is wasteful and error-prone.
-**Recommended: vendor `@playwright/mcp` (Apache-2.0) into our own package and
-extend it** to support a "shared context" mode:
-
-- Fork/vendor the `@playwright/mcp` source under `packages/` with license
-  attribution retained.
-- Add a `--shared-context` mode where the server attaches to the user's
-  **default/persistent context** (identified via CDP) instead of creating an
-  isolated context per connection.
-- Add identity-based tab ownership so cleanup can close only agent-opened tabs.
-
-Fallback if vendoring proves impractical: implement a minimal bespoke server
-covering only the tools agents actually use (see §7). Vendoring is preferred.
+- NG2. No multi-user tenancy; single-user (operator's profile).
+- NG3. No control of the user's *main* running Chrome (deliberately avoided —
+  dedicated instance only).
+- NG4. No perfect anti-bot evasion; sites that detect automation may challenge.
 
 ## 5. Architecture
 
 ```
 mcp-client (browserMode: shared)
-   └─ spawns ─► dsh-browser-server (our vendored/extended @playwright/mcp)
-                   └─ chromium.connectOverCDP(user's Chrome via extension)
-                       ├─ default/persistent context  ← agents operate HERE (shared session)
-                       └─ per-agent tab ownership ledger
+   └─ ensures dedicated Chrome is up ─► chrome-manager
+   │                                       └─ launch: chrome --remote-debugging-port=9222 \
+   │                                          --user-data-dir=<agent-profile> ...
+   └─ spawns ─► @playwright/mcp --cdp-endpoint http://127.0.0.1:9222
+                   └─ operates in the instance's DEFAULT context (shared session)
+                       └─ per-agent tab ownership ledger (cleanup)
 ```
 
 Components:
 
-1. **CDP connector** — connect to the user's running Chrome through the
-   Playwright extension endpoint (same token handshake as today).
-2. **Context manager** — identify the user's default/persistent context; in
-   `shared` mode all agents operate in it.
-3. **Tool registry** — the vendored toolset, adapted so page ops target the
-   shared context.
+1. **Chrome manager** — ensure a dedicated Chrome is running on
+   `--remote-debugging-port` with its own profile; health-check `/json/version`;
+   restart on crash; stop on shutdown.
+2. **CDP endpoint** — `http://127.0.0.1:<port>` handed to stock `@playwright/mcp`
+   via `--cdp-endpoint`.
+3. **Shared context** — stock server routes all page ops to the instance's
+   default context; sessions inherited from that profile.
 4. **Ownership ledger** — record every tab an agent opens (URL + timestamp +
    agent id); feed cleanup.
 5. **Cleanup engine** — on agent dispose, close only ledger-owned tabs; never
-   close pre-existing user tabs.
-6. **MCP server wrapper** — StdioServerTransport so mcp-client consumes it as a
-   normal MCP server.
+   close pre-existing tabs.
+6. **Session seeder** — populate the dedicated profile with the user's logins
+   (§6).
 
-## 6. Detailed design decisions
+## 6. Session seeding (the one open sub-problem)
 
-### 6.1 Attaching to the default context
+The dedicated instance starts with an empty profile, so it must be populated
+before agents can act as the user. Candidate strategies:
 
-- Use `chromium.connectOverCDP(endpoint)` where `endpoint` is the extension's
-  CDP websocket URL (derived from the same relay/token used today).
-- Enumerate `browser.contexts()`; select the persistent/default context (the
-  one holding the user's real profile), not a freshly created one.
-- In `shared` mode, do **not** create per-agent contexts; route all page ops to
-  the default context.
+- **S1 — One-time manual login.** User signs in once in the dedicated browser;
+  it persists in its profile. Simple, reliable, survives 2FA/CAPTCHA manually.
+  Cost: one manual sign-in per site.
+- **S2 — Cookie copy from main profile.** Copy cookies (+ encryption key /
+  Local State) from the user's main Chrome profile into the dedicated profile.
+  Zero manual steps, but fragile across Chrome versions and touches sensitive
+  credential material.
+- **S3 — Storage-state seed.** Export `storageState` from a logged-in session
+  and replay via CDP `Network.setCookies`. Works for cookie-auth sites; misses
+  localStorage-dependent sessions.
 
-Risk: identifying "the" default context reliably across Chrome versions.
-Mitigation: heuristic (persistent context / first non-empty) + config override
-(`sharedContextIndex`).
+Recommendation: ship **S1** as the default (reliable, low-risk) and keep **S2**
+as an opt-in convenience behind a documented caveat.
 
-### 6.2 Toolset parity
+## 7. Detailed design decisions
 
-Minimum tool set agents rely on (match `isolated` availability):
+### 7.1 Dedicated Chrome lifecycle
 
-`browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`,
-`browser_tabs`, `browser_evaluate`, `browser_hover`, `browser_press_key`,
-`browser_select_option`, `browser_fill_form`, `browser_wait_for`,
-`browser_take_screenshot`, `browser_resize`, `browser_close`,
-`browser_new_page` (opens a new tab in the shared context), plus
-`browser_console_messages`, `browser_network_requests`.
+- Fixed port range (e.g. `9222`) or allocated port; fixed profile dir under
+  `~/.dsh/agent-browser/`.
+- Launch flags: `--remote-debugging-port`, `--user-data-dir`,
+  `--profile-directory=Default`, `--no-first-run`, `--no-default-browser-check`.
+- Health check via `GET /json/version`; auto-relaunch on failure; refuse to run
+  if the port is taken by an unexpected process.
 
-Compatibility requirement: `browser_snapshot` output format must match what
-agents already parse in `isolated` mode, so prompts/system prompts work
-unchanged.
+### 7.2 Toolset parity
 
-### 6.3 Ownership-ledger cleanup
+Provided by stock `@playwright/mcp` unchanged — no adaptation needed beyond
+confirming snapshot format matches what agents already parse.
 
-- Record on open: `{ agentId, url, tabId, openedAt }`.
-- On dispose: close tabs whose `agentId` matches AND that were opened by that
-  agent; ignore everything else.
-- Use URL-exact / whose-clause closes (reuse the technique proven in
-  `chromeSweep.ts`) to avoid index races on the shared tab strip.
-- Never close a tab that predates the agent's session.
+### 7.3 Ownership-ledger cleanup
 
-### 6.4 Concurrency
+Same design as before: record on open, close only ledger-owned tabs on dispose,
+using whose-clause closes to avoid index races on the shared tab strip.
 
-- Reuse the global cap (`maxConcurrentBrowsers`, default 3).
-- In `shared` mode all agents share one context, so "connections" ≈ active
-  agent sessions; cap still applies to prevent overwhelming Chrome.
+### 7.4 Concurrency
 
-### 6.5 Lazy / defer-discovery
+Reuse the global cap (`maxConcurrentBrowsers`, default 3). All agents share one
+instance/context; cap limits simultaneous active sessions.
 
-- Preserve lazy connect + defer-discovery semantics: no subprocess until first
-  browser use; idle disconnect; reconnect on demand.
+### 7.5 Lazy / defer-discovery
 
-### 6.6 Security
+Preserve lazy connect + defer-discovery: no subprocess until first browser use;
+idle disconnect; reconnect on demand.
 
-- Token handling identical to today (env-supplied, redacted from results).
-- The shared context exposes the user's real session to agents — document this
-  prominently; it is the point of the mode.
+### 7.6 Security
 
-## 7. Bespoke-server fallback (if vendoring fails)
-
-Minimal server implementing only §6.2 tools against the default context via
-Playwright directly. Lower fidelity, lower maintenance surface, but still meets
-G1/G2/G3 for core flows.
+Document prominently that `shared` mode exposes the user's real session to
+agents — that is the point of the mode.
 
 ## 8. Edge cases
 
-- EC1. User's Chrome not running / extension not connected → clear error,
-  graceful retry.
-- EC2. Multiple agents sharing one context concurrently → ownership ledger +
-  whose-clause closes prevent cross-agent deletion.
-- EC3. Site detects automation → may challenge; document limitations.
-- EC4. Profile locked by another instance → detect and report.
-- EC5. Crash / force-kill stranding → reuse stale-page sweep concepts.
+- EC1. Dedicated Chrome crashed / not running → manager relaunches; clear error
+  during outage.
+- EC2. Port collision with an unexpected process → detect and abort with a clear
+  message rather than hijacking.
+- EC3. Multiple agents sharing one context → ownership ledger + whose-clause
+  closes prevent cross-agent deletion.
+- EC4. Site detects automation → may challenge; document limitations.
+- EC5. Force-kill strands tabs → reuse stale-page sweep concepts.
 - EC6. User logs out mid-task → agents see logged-out state (expected).
 
 ## 9. Risks and mitigations
 
 | Risk | Likelihood | Impact | Mitigation |
 |------|-----------|--------|------------|
-| Identifying default context reliably | Medium | High | Heuristic + config override; test across versions |
-| Vendored code drift from upstream | Medium | Medium | Pin version; document upgrade procedure |
-| Snapshot format incompatibility | Medium | High | Golden tests comparing isolated vs shared snapshots |
+| Seeding fragility (S2) | Medium | Medium | Ship S1 default; gate S2 behind opt-in |
+| Dedicated Chrome drifts from user's live logins | Medium | Low | Refresh via reseed / manual login |
 | Shared-context interference between agents | Medium | Medium | Ownership ledger + whose-clause closes |
 | Anti-bot challenges on target sites | High | Medium | Document; keep programmatic-login escape hatch |
+| Snapshot format mismatch vs isolated | Low | High | Golden tests comparing isolated vs shared |
 
 ## 10. Milestones
 
-- **M1 — Proof of concept:** CDP connect + default-context identification +
-  navigate + snapshot in shared context.
-- **M2 — Toolset parity:** implement/adapt full §6.2 tool set; golden snapshot
-  tests.
-- **M3 — Ownership + cleanup:** ledger + dispose-time close of agent tabs only.
-- **M4 — Integration:** wire into mcp-client `shared` mode; concurrency +
-  lazy/defer; config matrix finalized.
+- **M1 — Done:** CDP-attach proof; confirmed `--cdp-endpoint` operates in the
+  default context; Claude-in-Chrome pattern studied.
+- **M2 — Chrome manager:** launch/health/restart of dedicated instance; wiring
+  into mcp-client `shared` mode.
+- **M3 — Seeding:** implement chosen strategy (S1 default, S2 opt-in).
+- **M4 — Ownership + cleanup:** ledger + dispose-time close of agent tabs only.
 - **M5 — Hardening:** edge cases, crash recovery, docs, patch + PR.
 
 ## 11. Effort estimate
 
-Large. Estimated **2 – 4 weeks** of focused work across M1–M5 (vendoring path),
-more if bespoke fallback is required. M1 is a discrete spike that de-risks the
-highest-uncertainty item (§6.1) before committing to the full build.
+Much smaller than the original vendoring plan (no custom server). Roughly
+**1 – 2 weeks** across M2–M5, dominated by lifecycle management and seeding
+robustness rather than tool reimplementation.
 
 ## 12. Acceptance criteria
 
-- AC1. In `shared` mode, an agent navigating to a site where the user is logged
-  in arrives logged in.
-- AC2. Dispose closes only agent-opened tabs; user tabs untouched.
+- AC1. In `shared` mode, an agent navigating to a site where the dedicated
+  instance is logged in arrives logged in.
+- AC2. Dispose closes only agent-opened tabs; pre-existing tabs untouched.
 - AC3. Core browsing tasks succeed equivalently to `isolated` mode.
 - AC4. Concurrency cap honored; lazy/defer semantics preserved.
-- AC5. Chrome-unreachable degrades with a clear error, not a hang.
+- AC5. Dedicated Chrome crash triggers auto-relaunch, not a hang.
 - AC6. Patch applies cleanly to upstream baseline and builds.
 
 ## 13. Rollout
 
-1. Spike M1 to retire §6.1 risk.
-2. Build M2–M5 incrementally with tests at each milestone.
-3. Flip `browserMode: shared` from degraded to functional in mcp-client.
-4. Regenerate patch; commit + push dsh-in-chrome; update upstream PR branch.
+1. M2 Chrome manager + flip `browserMode: shared` from degraded to functional.
+2. M3 seeding (S1 first).
+3. M4 ownership + cleanup.
+4. M5 hardening; regenerate patch; commit + push dsh-in-chrome; update upstream
+   PR branch.
 5. Update docs (`BROWSER-MODES.md`) marking `shared` as GA.

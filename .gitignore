@@ -4,3 +4,6 @@
 *.local.yml
 .env
 .env.*
+
+# Stealth backend virtualenv (contains AGPL nodriver; never commit it).
+stealth-backend/.venv/
